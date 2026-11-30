@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/RabbITCybErSeC/IMTREX/db"
 )
 
 // LogLine is one captured backend log entry exposed by the /api/logs endpoints.
@@ -212,12 +212,12 @@ func parseLog(line string) LogLine {
 
 func levelOf(msg string) string {
 	low := strings.ToLower(msg)
-	for _, k := range []string{"fatal", "panic", "error", "err:", "失败", "丢弃", "拒绝", "✕", "不可达"} {
+	for _, k := range []string{"fatal", "panic", "error", "err:", "failed", "failure", "dropped", "refus", "reject", "unreachable", "✕"} {
 		if strings.Contains(low, k) {
 			return "error"
 		}
 	}
-	for _, k := range []string{"warn", "disabled", "禁用", "skip", "stopped", "⚠", "重试"} {
+	for _, k := range []string{"warn", "disabled", "skip", "stopped", "retry", "retrying", "⚠"} {
 		if strings.Contains(low, k) {
 			return "warn"
 		}

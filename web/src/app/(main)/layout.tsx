@@ -37,6 +37,10 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
     if (auth.getToken()) {
       setAuthed(true);
     } else {
+      // When the client-side guard decides we are not logged in, the cookie has to be cleared too: otherwise proxy.ts
+      // redirects us from /login back to the main UI purely because "the cookie exists", bouncing back and forth with this guard
+      // into an infinite redirect -> a blank page (triggered when the cookie and localStorage disagree).
+      auth.clearToken();
       window.location.href = "/login";
     }
   }, []);

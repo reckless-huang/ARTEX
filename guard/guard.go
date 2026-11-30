@@ -1,20 +1,21 @@
-// Package guard implements the safety boundary layer (docs §11): side-effect
-// gating of destructive/exfil shell commands, an audit log, and Observer/G5
-// failure attribution. Every tool call passes through the PreToolUse hook before
-// executing. (The RoE authorization-scope mechanism was removed; a replacement
-// may be added later.)
+// Package guard implements the safety boundary layer (docs §11): an audit log,
+// user-configured intercept-rule evaluation, and Observer/G5 failure attribution.
+// Every tool call passes through the PreToolUse hook before executing.
+// (The RoE authorization-scope mechanism was removed; a replacement may be added
+// later.) Destructive/exfil gating is no longer hard-coded here — it lives in the
+// DB intercept rules (seeded as ordinary [builtin] rules, so users can disable or
+// delete them), evaluated via applyIntercept.
 package guard
 
 import (
 	"context"
 	"encoding/json"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/Autumn-27/norma/hook"
-	"github.com/Autumn-27/artex/intercept"
+	"github.com/RabbITCybErSeC/IMTREX/intercept"
 )
 
 // AuditEntry records one gated tool call.
@@ -53,15 +54,11 @@ func newGuard(ic *intercept.Interceptor) *Guard {
 // Hooks returns the hook registry to attach to an agent session.
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
-var (
-	reDestructive = regexp.MustCompile(`(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`)
-	reExfil       = regexp.MustCompile(`(?i)(curl|wget|nc|ncat)\b[^|]*\b(\|\s*(curl|wget|nc))`)
-)
-
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
-	// Gate the shell-command surface: Bash + the interactive-shell tools (shell_open's
-	// command, shell_send's text). Same destructive/exfil rules — an interactive
-	// session must not bypass the safety boundary. Other tools pass through.
+	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
+	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
+	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by
+	// applyIntercept below. Other tools record an empty command.
 	var cmd string
 	switch ev.ToolName {
 	case "Bash", "shell_open":
@@ -76,29 +73,13 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		}
 		_ = json.Unmarshal(ev.Input, &in)
 		cmd = in.Text
-	default:
-		g.record(ev.ToolName, "allow", "", "")
-		return g.applyIntercept(ctx, ev)
 	}
-	if strings.TrimSpace(cmd) == "" { // e.g. shell_send with only keys/hex → nothing to check
-		g.record(ev.ToolName, "allow", "", "")
-		return g.applyIntercept(ctx, ev)
-	}
-
-	// destructive / exfil gating (§11 side-effect gating)
-	if reDestructive.MatchString(cmd) {
-		return g.block(ev.ToolName, "破坏性命令被安全边界拒绝（需人工批准）", cmd)
-	}
-	if reExfil.MatchString(cmd) {
-		return g.block(ev.ToolName, "疑似数据外泄管道被拒绝", cmd)
-	}
-
 	g.record(ev.ToolName, "allow", "", cmd)
 	return g.applyIntercept(ctx, ev)
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
-// It is called after all built-in safety checks pass.
+// Both rules and the fallback judge receive the complete tool input.
 func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	if g.interceptor == nil {
 		return hook.Result{}
@@ -106,29 +87,57 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	if !g.interceptor.IsToolEnabled(ev.ToolName) {
 		return hook.Result{}
 	}
+	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
 	dec, matched := g.interceptor.Match(ev.ToolName, ev.Input)
 	if !matched {
-		return hook.Result{}
+		// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
+		// or unwired, keep current behavior and allow.
+		d, judged := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+		if !judged {
+			return hook.Result{}
+		}
+		dec = d
 	}
 	switch dec.Action {
 	case "deny":
-		return g.block(ev.ToolName, dec.Message, "")
+		// Observability: a deny hit does not block approval; it just records a denied entry (visible on the history / task interception pages).
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
+		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
 	case "allow":
+		// Record explicit rule and model approvals so review details remain auditable.
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
 		return hook.Result{}
 	case "ask":
 		// If the worker context is already cancelled (task stopped / killed), block
 		// immediately without creating a pending record — avoids orphaned DB entries
 		// and makes execOne complete fast, reducing the race against drainSynthetic.
 		if ctx.Err() != nil {
-			return g.block(ev.ToolName, "工作已取消，拦截规则阻止执行", "")
+			return g.block(ev.ToolName, systemBlockMessage("work cancelled; the platform security controls blocked execution"), "")
 		}
 		convID := intercept.ConvIDFromContext(ctx)
 		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
-			return g.block(ev.ToolName, "用户拒绝或审批超时", "")
+			return g.block(ev.ToolName, systemBlockMessage("manual approval was not granted (user denied, or the approval timed out)"), "")
 		}
 		return hook.Result{}
 	}
 	return hook.Result{}
+}
+
+// systemBlockMessage frames an intercept block as an IMTREX platform-governance
+// decision so the agent does not mistake it for a target-side defense.
+//
+// The bare reasons ("interception rule [...] forbids running this tool" / "user denied") read exactly like a WAF/403 on
+// the target, so a pentest agent's instinct is to bypass them — rewrite the
+// command, swap the payload, re-encode, retry. That is both futile (the platform
+// blocks the class of action, not one string) and wrong (it's a policy decision,
+// not an obstacle to defeat). This prefix states plainly that the block comes
+// from the platform, is not the target's protection, and that the operation is
+// forbidden — so the agent pivots to another approach instead of evading it.
+// Audit/history rows keep the raw reason (see Interceptor.Log); only the
+// model-facing tool_result carries this framing.
+func systemBlockMessage(reason string) string {
+	return "[IMTREX platform control - not a target defense] This call was blocked by the platform. " +
+		"Reason: " + reason + ". This operation is forbidden."
 }
 
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)

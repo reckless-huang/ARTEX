@@ -17,8 +17,9 @@ type Tool struct {
 	Agents      []string        `json:"agents"`
 	Enabled     bool            `json:"enabled"`
 	Kind        string          `json:"kind"`     // builtin | command | script | http
-	Exec        json.RawMessage `json:"exec"`     // 自定义工具执行规格(kind!=builtin)
-	Deferred    bool            `json:"deferred"` // schema 延迟(走 SearchExtraTools/ExecuteExtraTool)
+	Exec        json.RawMessage `json:"exec"`     // the custom tool's execution spec (kind!=builtin)
+	Deferred    bool            `json:"deferred"` // the schema is deferred (via SearchExtraTools/ExecuteExtraTool)
+	Calls       int             `json:"calls"`    // runtime ledger aggregate; not stored in tools
 }
 
 const toolCols = `key, system, description, schema, agents, enabled, kind, exec, deferred`
@@ -58,6 +59,14 @@ func (d *DB) AddAgentToToolBinding(agentKey string, keys []string) error {
 // binding. Uses jsonb `-` (remove array element) guarded by `?` (membership).
 func (d *DB) RemoveAgentFromToolBindings(agentKey string) error {
 	_, err := d.Exec(`UPDATE tools SET agents = agents - $1 WHERE agents ? $1`, agentKey)
+	return err
+}
+
+// RemoveAgentFromTool strips one agent key from a SINGLE tool's `agents` array —
+// used by one-time migrations that change a tool's default binding on existing DBs
+// (SeedTool is first-insert-only, so a changed default never reaches a seeded row).
+func (d *DB) RemoveAgentFromTool(agentKey, toolKey string) error {
+	_, err := d.Exec(`UPDATE tools SET agents = agents - $1 WHERE key=$2 AND agents ? $1`, agentKey, toolKey)
 	return err
 }
 

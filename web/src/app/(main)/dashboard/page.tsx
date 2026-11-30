@@ -1,41 +1,31 @@
 "use client";
 
 import * as React from "react";
+
 import Link from "next/link";
+
 import {
   ActivityIcon,
   ArrowUpRightIcon,
   BugIcon,
   ClockIcon,
   NetworkIcon,
-  PlusIcon,
   ShieldCheckIcon,
   TargetIcon,
   ZapIcon,
 } from "lucide-react";
-import {
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip as RechartsTooltip,
-} from "recharts";
-import {
-  ChartContainer,
-  ChartTooltip,
-  ChartTooltipContent,
-  type ChartConfig,
-} from "@/components/ui/chart";
-import { cn } from "@/lib/utils";
+import { Bar, BarChart, CartesianGrid, Tooltip as RechartsTooltip, XAxis, YAxis } from "recharts";
+
+import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
-import { StatusBadge } from "@/components/status-badge";
 import { api } from "@/lib/api";
 import type {
   Activity,
   Agent,
+  ConvTokenSummary,
   Finding,
   InterceptPending,
   LLMProfile,
@@ -47,31 +37,30 @@ import type {
   TokenTotal,
   Tool,
   TrafficExchange,
-  ConvTokenSummary,
+  UsageStats,
 } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 // ── chart constants ───────────────────────────────────────────────────────────
 
 const dailyTrendConfig = {
-  input:     { label: "输入",   color: "hsl(217 91% 60%)" },
-  output:    { label: "输出",   color: "hsl(263 70% 60%)" },
-  cacheRead: { label: "缓存读", color: "hsl(160 60% 45%)" },
+  input: { label: "Input", color: "hsl(217 91% 60%)" },
+  output: { label: "Output", color: "hsl(263 70% 60%)" },
+  cacheRead: { label: "Cache reads", color: "hsl(160 60% 45%)" },
 } satisfies ChartConfig;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 function fmtRel(ts?: string | number): string {
   if (!ts) return "—";
-  const ms =
-    Date.now() -
-    (typeof ts === "number" ? ts * 1000 : Date.parse(ts as string));
+  const ms = Date.now() - (typeof ts === "number" ? ts * 1000 : Date.parse(ts as string));
   const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s 前`;
+  if (s < 60) return `${s}s ago`;
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m 前`;
+  if (m < 60) return `${m}m ago`;
   const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h 前`;
-  return `${Math.floor(h / 24)}d 前`;
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
 }
 
 function fmtTokens(n: number): string {
@@ -81,12 +70,12 @@ function fmtTokens(n: number): string {
 }
 
 const ASSET_TYPE_LABELS: Record<string, string> = {
-  root_domain: "根域名",
+  root_domain: "Root domain",
   ip: "IP",
-  subdomain: "子域名",
-  app: "应用",
-  service: "服务",
-  endpoint: "端点",
+  subdomain: "Subdomain",
+  app: "App",
+  service: "Service",
+  endpoint: "Endpoint",
 };
 
 const ASSET_COLORS: Record<string, string> = {
@@ -115,14 +104,7 @@ function statusBg(code: number): string {
 // ── sub-components ────────────────────────────────────────────────────────────
 
 function LiveDot({ className }: { className?: string }) {
-  return (
-    <span
-      className={cn(
-        "inline-block size-1.5 shrink-0 animate-pulse rounded-full bg-blue-400",
-        className,
-      )}
-    />
-  );
+  return <span className={cn("inline-block size-1.5 shrink-0 animate-pulse rounded-full bg-blue-400", className)} />;
 }
 
 function SectionTitle({
@@ -157,6 +139,7 @@ export default function DashboardPage() {
   const [activity, setActivity] = React.useState<Activity[]>([]);
   const [tokens, setTokens] = React.useState<TokenTotal | null>(null);
   const [convTokens, setConvTokens] = React.useState<ConvTokenSummary[]>([]);
+  const [usageStats, setUsageStats] = React.useState<UsageStats | null>(null);
   const [assetCounts, setAssetCounts] = React.useState<Record<string, number>>({});
   const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
   const [agents, setAgents] = React.useState<Agent[]>([]);
@@ -165,13 +148,46 @@ export default function DashboardPage() {
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
 
-  // fast poll: tasks, findings, stats, pending, activity (every 5s)
+  // The task list is the most expensive dashboard source. Poll it independently
+  // so a large history cannot hold back every other dashboard panel.
   React.useEffect(() => {
     let alive = true;
+    let loading = false;
+    let signature = "";
     const load = async () => {
+      if (loading) return;
+      loading = true;
       try {
-        const [tr, fr, sr, sets, pr, act, tok, ctok] = await Promise.all([
-          api.tasks(),
+        const tr = await api.tasks();
+        if (!alive) return;
+        const nextSignature = JSON.stringify(tr.tasks);
+        if (nextSignature !== signature) {
+          signature = nextSignature;
+          setTasks(tr.tasks);
+        }
+      } catch {
+        /* transient errors — next poll retries */
+      } finally {
+        loading = false;
+      }
+    };
+    void load();
+    const t = setInterval(load, 5000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
+
+  // The remaining fast sources stay batched so one poll causes a single render.
+  React.useEffect(() => {
+    let alive = true;
+    let loading = false;
+    const load = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const [findings, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
           api.findings(),
           api.stats(),
           api.settings(),
@@ -181,21 +197,25 @@ export default function DashboardPage() {
           api.conversationTokens(),
         ]);
         if (!alive) return;
-        setTasks(tr.tasks);
-        setFindings(fr);
-        setStats(sr);
-        setSettings(sets);
-        setPending(pr);
-        setActivity(act.items);
-        setTokens(tok.total ?? null);
-        setConvTokens(ctok);
+        setFindings(findings);
+        setStats(stats);
+        setSettings(settings);
+        setPending(pending);
+        setActivity(activity.items);
+        setTokens(tokens.total ?? null);
+        setConvTokens(conversationTokens);
       } catch {
-        /* transient errors — next poll retries */
+        // Preserve stale data and retry on the next interval.
+      } finally {
+        loading = false;
       }
     };
-    load();
-    const t = setInterval(load, 5000);
-    return () => { alive = false; clearInterval(t); };
+    void load();
+    const timer = setInterval(load, 5000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
   }, []);
 
   // slow poll: traffic, assets, system-static (every 15s)
@@ -203,16 +223,16 @@ export default function DashboardPage() {
     let alive = true;
     const load = async () => {
       try {
-        const [traf, counts, agentList, mcpList, skillList, toolList, profileList] =
-          await Promise.all([
-            api.traffic(0, 50),
-            api.assetCounts(),
-            api.agents(),
-            api.mcpServers(),
-            api.skills(),
-            api.tools(),
-            api.llmProfiles(),
-          ]);
+        const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
+          api.traffic(0, 50),
+          api.assetCounts(),
+          api.agents(),
+          api.mcpServers(),
+          api.skills(),
+          api.tools(),
+          api.llmProfiles(),
+          api.usageStats(365),
+        ]);
         if (!alive) return;
         setTraffic(traf.exchanges ?? []);
         setAssetCounts(counts ?? {});
@@ -221,13 +241,17 @@ export default function DashboardPage() {
         setSkills(skillList);
         setTools(toolList);
         setLLMProfiles(profileList);
+        setUsageStats(usage);
       } catch {
         /* transient errors */
       }
     };
-    load();
+    void load();
     const t = setInterval(load, 15000);
-    return () => { alive = false; clearInterval(t); };
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
   }, []);
 
   // ── derived ───────────────────────────────────────────────────────────────
@@ -239,7 +263,7 @@ export default function DashboardPage() {
   }, [tasks]);
 
   const findingsBySev = React.useMemo(() => {
-    const m = { high: 0, medium: 0, low: 0 };
+    const m = { critical: 0, high: 0, medium: 0, low: 0 };
     for (const f of findings) {
       if (f.severity in m) m[f.severity as keyof typeof m]++;
     }
@@ -249,20 +273,13 @@ export default function DashboardPage() {
   const sortedTasks = React.useMemo(
     () =>
       [...tasks]
-        .sort(
-          (a, b) =>
-            (b.last_activity_unix ?? b.created_unix ?? 0) -
-            (a.last_activity_unix ?? a.created_unix ?? 0),
-        )
+        .sort((a, b) => (b.last_activity_unix ?? b.created_unix ?? 0) - (a.last_activity_unix ?? a.created_unix ?? 0))
         .slice(0, 5),
     [tasks],
   );
 
   const recentFindings = React.useMemo(
-    () =>
-      [...findings]
-        .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts))
-        .slice(0, 8),
+    () => [...findings].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 8),
     [findings],
   );
 
@@ -275,10 +292,7 @@ export default function DashboardPage() {
     [activity],
   );
 
-  const totalAssets = React.useMemo(
-    () => Object.values(assetCounts).reduce((a, b) => a + b, 0),
-    [assetCounts],
-  );
+  const totalAssets = React.useMemo(() => Object.values(assetCounts).reduce((a, b) => a + b, 0), [assetCounts]);
 
   // asset type breakdown
   const assetByType = React.useMemo(() => {
@@ -303,9 +317,7 @@ export default function DashboardPage() {
   }, [traffic]);
 
   const trafficMax = Math.max(...trafficByCodes.map((x) => x.n), 1);
-  const recentTraffic = [...traffic]
-    .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts))
-    .slice(0, 5);
+  const recentTraffic = [...traffic].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 5);
 
   // system
   const activeProfile = llmProfiles.find((p) => p.is_default);
@@ -316,100 +328,147 @@ export default function DashboardPage() {
   // tasks whose llm_profile_id is null/undefined used the active default profile
   const defaultProfileId = activeProfile ? Number(activeProfile.id) : null;
 
-  const tokenByProfile = React.useMemo<
-    Map<number | null, { input: number; output: number; cacheRead: number; cacheWrite: number; taskCount: number }>
-  >(() => {
-    const m = new Map<number | null, { input: number; output: number; cacheRead: number; cacheWrite: number; taskCount: number }>();
-    for (const t of tasks) {
-      // null means "used whatever was active" → bucket under defaultProfileId
-      const key = t.llm_profile_id != null ? t.llm_profile_id : defaultProfileId;
-      const prev = m.get(key) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
-      m.set(key, {
-        input: prev.input + (t.tokens?.input_tokens ?? 0),
-        output: prev.output + (t.tokens?.output_tokens ?? 0),
-        cacheRead: prev.cacheRead + (t.tokens?.cache_read_tokens ?? 0),
-        cacheWrite: prev.cacheWrite + (t.tokens?.cache_write_tokens ?? 0),
-        taskCount: prev.taskCount + 1,
-      });
-    }
-    // merge conversation (chat) usage into the same per-profile buckets — token sums
-    // only; taskCount stays a task count.
-    for (const c of convTokens) {
-      const key = c.llm_profile_id != null ? c.llm_profile_id : defaultProfileId;
-      const prev = m.get(key) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
-      m.set(key, {
-        input: prev.input + c.input_tokens,
-        output: prev.output + c.output_tokens,
-        cacheRead: prev.cacheRead + c.cache_read_tokens,
-        cacheWrite: prev.cacheWrite + c.cache_write_tokens,
-        taskCount: prev.taskCount,
-      });
-    }
-    return m;
-  }, [tasks, convTokens, defaultProfileId]);
-
-  // selected profile tab: "all" = 全部; number = specific profile id
+  // The data source switch: the old one = activity (task.tokens + conversations), the new one = the llm_usage metering ledger.
+  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("old");
+  // selected profile tab: "all" = everything; number = specific profile id
   const [tokenTab, setTokenTab] = React.useState<number | null | "all">("all");
   // day range for the daily bar chart
   const [tokenDays, setTokenDays] = React.useState<7 | 30 | 90 | 180 | 365>(30);
 
+  // profile name -> id, used to map llm_usage's profile_name onto the existing profile tabs.
+  const profileIdByName = React.useMemo(() => {
+    const m = new Map<string, number>();
+    for (const p of llmProfiles) m.set(p.name, Number(p.id));
+    return m;
+  }, [llmProfiles]);
+
+  type Bucket = { input: number; output: number; cacheRead: number; cacheWrite: number; taskCount: number };
+
+  // Old: bucketed by profile (from activity's task.tokens plus the conversation usage).
+  const tokenByProfileOld = React.useMemo<Map<number | null, Bucket>>(() => {
+    const m = new Map<number | null, Bucket>();
+    const fold = (key: number | null, inp: number, out: number, cr: number, cw: number, addTask: boolean) => {
+      const prev = m.get(key) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
+      m.set(key, {
+        input: prev.input + inp,
+        output: prev.output + out,
+        cacheRead: prev.cacheRead + cr,
+        cacheWrite: prev.cacheWrite + cw,
+        taskCount: prev.taskCount + (addTask ? 1 : 0),
+      });
+    };
+    for (const t of tasks) {
+      fold(
+        t.llm_profile_id ?? defaultProfileId,
+        t.tokens?.input_tokens ?? 0,
+        t.tokens?.output_tokens ?? 0,
+        t.tokens?.cache_read_tokens ?? 0,
+        t.tokens?.cache_write_tokens ?? 0,
+        true,
+      );
+    }
+    for (const c of convTokens) {
+      fold(
+        c.llm_profile_id ?? defaultProfileId,
+        c.input_tokens,
+        c.output_tokens,
+        c.cache_read_tokens,
+        c.cache_write_tokens,
+        false,
+      );
+    }
+    return m;
+  }, [tasks, convTokens, defaultProfileId]);
+
+  // New: bucketed by profile (from the global llm_usage aggregate, exact per call).
+  const tokenByProfileNew = React.useMemo<Map<number | null, Bucket>>(() => {
+    const m = new Map<number | null, Bucket>();
+    for (const p of usageStats?.by_profile ?? []) {
+      // It matched no existing profile (renamed/deleted/empty name) -> it falls into the default bucket and still counts towards "everything".
+      const key = profileIdByName.get(p.profile_name) ?? defaultProfileId;
+      const prev = m.get(key) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
+      m.set(key, {
+        input: prev.input + p.input_tokens,
+        output: prev.output + p.output_tokens,
+        cacheRead: prev.cacheRead + p.cache_read_tokens,
+        cacheWrite: prev.cacheWrite + p.cache_write_tokens,
+        taskCount: prev.taskCount + p.tasks,
+      });
+    }
+    return m;
+  }, [usageStats, profileIdByName, defaultProfileId]);
+
+  const tokenByProfile = tokenVersion === "new" ? tokenByProfileNew : tokenByProfileOld;
+
   const displayedTokens = React.useMemo(() => {
     if (tokenTab === "all") {
-      // sum across all profiles
-      let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, taskCount = 0;
+      let input = 0,
+        output = 0,
+        cacheRead = 0,
+        cacheWrite = 0,
+        taskCount = 0;
       for (const v of tokenByProfile.values()) {
-        input += v.input; output += v.output;
-        cacheRead += v.cacheRead; cacheWrite += v.cacheWrite;
+        input += v.input;
+        output += v.output;
+        cacheRead += v.cacheRead;
+        cacheWrite += v.cacheWrite;
         taskCount += v.taskCount;
       }
       return { input, output, cacheRead, cacheWrite, taskCount };
     }
     const v = tokenByProfile.get(tokenTab as number | null);
-    return v ? { input: v.input, output: v.output, cacheRead: v.cacheRead, cacheWrite: v.cacheWrite, taskCount: v.taskCount }
-             : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
+    return v
+      ? { input: v.input, output: v.output, cacheRead: v.cacheRead, cacheWrite: v.cacheWrite, taskCount: v.taskCount }
+      : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
   }, [tokenTab, tokenByProfile]);
 
-  // daily token data: tasks grouped by date, filtered by day range and selected profile
-  const dailyTokenData = React.useMemo(() => {
+  // Old daily: the totals of each task/conversation are bucketed by its creation date (an approximation, not the real daily consumption).
+  const dailyTokenDataOld = React.useMemo(() => {
     const now = new Date();
     now.setDate(now.getDate() - tokenDays);
     const cutoff = now.toISOString().slice(0, 10);
-
     const m = new Map<string, { input: number; output: number; cacheRead: number }>();
+    const fold = (date: string, inp: number, out: number, cr: number) => {
+      if (date < cutoff) return;
+      const prev = m.get(date) ?? { input: 0, output: 0, cacheRead: 0 };
+      m.set(date, { input: prev.input + inp, output: prev.output + out, cacheRead: prev.cacheRead + cr });
+    };
     for (const t of tasks) {
-      // filter by profile tab when not "all"
-      if (tokenTab !== "all") {
-        const taskKey = t.llm_profile_id ?? defaultProfileId;
-        if (taskKey !== tokenTab) continue;
-      }
-      const date = t.created_at.slice(0, 10);
-      if (date < cutoff) continue;
-      const prev = m.get(date) ?? { input: 0, output: 0, cacheRead: 0 };
-      m.set(date, {
-        input:     prev.input     + (t.tokens?.input_tokens      ?? 0),
-        output:    prev.output    + (t.tokens?.output_tokens     ?? 0),
-        cacheRead: prev.cacheRead + (t.tokens?.cache_read_tokens ?? 0),
-      });
+      if (tokenTab !== "all" && (t.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
+      fold(
+        t.created_at.slice(0, 10),
+        t.tokens?.input_tokens ?? 0,
+        t.tokens?.output_tokens ?? 0,
+        t.tokens?.cache_read_tokens ?? 0,
+      );
     }
-    // merge conversation usage by conversation created_at date, same profile filter.
     for (const c of convTokens) {
-      if (tokenTab !== "all") {
-        const convKey = c.llm_profile_id ?? defaultProfileId;
-        if (convKey !== tokenTab) continue;
-      }
-      const date = c.created_at.slice(0, 10);
-      if (date < cutoff) continue;
-      const prev = m.get(date) ?? { input: 0, output: 0, cacheRead: 0 };
-      m.set(date, {
-        input:     prev.input     + c.input_tokens,
-        output:    prev.output    + c.output_tokens,
-        cacheRead: prev.cacheRead + c.cache_read_tokens,
+      if (tokenTab !== "all" && (c.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
+      fold(c.created_at.slice(0, 10), c.input_tokens, c.output_tokens, c.cache_read_tokens);
+    }
+    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
+  }, [tasks, convTokens, tokenDays, tokenTab, defaultProfileId]);
+
+  // New daily: the real daily consumption from llm_usage (ts is the actual moment of the call).
+  const dailyTokenDataNew = React.useMemo(() => {
+    const now = new Date();
+    now.setDate(now.getDate() - tokenDays);
+    const cutoff = now.toISOString().slice(0, 10);
+    const m = new Map<string, { input: number; output: number; cacheRead: number }>();
+    for (const d of usageStats?.daily ?? []) {
+      if (d.date < cutoff) continue;
+      if (tokenTab !== "all" && (profileIdByName.get(d.profile_name) ?? defaultProfileId) !== tokenTab) continue;
+      const prev = m.get(d.date) ?? { input: 0, output: 0, cacheRead: 0 };
+      m.set(d.date, {
+        input: prev.input + d.input_tokens,
+        output: prev.output + d.output_tokens,
+        cacheRead: prev.cacheRead + d.cache_read_tokens,
       });
     }
-    return [...m.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [tasks, convTokens, tokenDays, tokenTab, defaultProfileId]);
+    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
+  }, [usageStats, tokenDays, tokenTab, profileIdByName, defaultProfileId]);
+
+  const dailyTokenData = tokenVersion === "new" ? dailyTokenDataNew : dailyTokenDataOld;
 
   // activity kind label
   function kindLabel(a: Activity): string {
@@ -434,137 +493,142 @@ export default function DashboardPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 pb-6">
-
       {/* ── Header ── */}
-      <div className="flex items-center justify-between">
+      <div>
         <div>
-          <h1 className="text-lg font-semibold tracking-tight">总览</h1>
-          <p className="text-xs text-muted-foreground">系统全局状态 · 实时刷新</p>
+          <h1 className="text-lg font-semibold tracking-tight">Overview</h1>
+          <p className="text-xs text-muted-foreground">The global system state - refreshed live</p>
         </div>
-        <Link href="/function/tasks">
-          <button className="flex items-center gap-1.5 rounded-lg bg-foreground px-3 py-1.5 text-xs font-medium text-background transition-opacity hover:opacity-90">
-            <PlusIcon className="size-3.5" />
-            新建任务
-          </button>
-        </Link>
       </div>
 
       {/* ── Row 1: 5 stat cards ── */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-
-        {/* 活跃任务 */}
+        {/* Active tasks */}
         <Card className="gap-1">
           <CardHeader className="pb-0">
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <TargetIcon className="size-3" /> 活跃任务
+              <TargetIcon className="size-3" /> Active tasks
             </div>
             <div className="flex items-baseline gap-1.5">
-              <span className="text-2xl font-semibold tabular-nums">
-                {tasksByStatus.running ?? 0}
-              </span>
+              <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running ?? 0}</span>
               <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
             </div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
-            {(tasksByStatus.running ?? 0) > 0 && (
-              <span className="text-blue-400">探索 {tasksByStatus.running}</span>
-            )}
-            {(tasksByStatus.paused ?? 0) > 0 && (
-              <span className="text-amber-400">暂停 {tasksByStatus.paused}</span>
-            )}
-            {(tasksByStatus.done ?? 0) > 0 && (
-              <span className="text-emerald-400">完成 {tasksByStatus.done}</span>
-            )}
-            {tasks.length === 0 && (
-              <span className="text-muted-foreground">暂无任务</span>
-            )}
+            {(tasksByStatus.running ?? 0) > 0 && <span className="text-blue-400">exploring {tasksByStatus.running}</span>}
+            {(tasksByStatus.paused ?? 0) > 0 && <span className="text-amber-400">paused {tasksByStatus.paused}</span>}
+            {(tasksByStatus.done ?? 0) > 0 && <span className="text-emerald-400">done {tasksByStatus.done}</span>}
+            {tasks.length === 0 && <span className="text-muted-foreground">No task yet</span>}
           </CardContent>
         </Card>
 
-        {/* 确认发现 */}
+        {/* Confirmed findings */}
         <Card className="gap-1">
           <CardHeader className="pb-0">
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <BugIcon className="size-3" /> 确认发现
+              <BugIcon className="size-3" /> Confirmed findings
             </div>
-            <div className="text-2xl font-semibold tabular-nums">
-              {findings.length}
-            </div>
+            <div className="text-2xl font-semibold tabular-nums">{findings.length}</div>
           </CardHeader>
-          <CardContent className="flex gap-2.5 text-[10px]">
-            <span className="text-red-400">高危 {findingsBySev.high}</span>
-            <span className="text-amber-400">中危 {findingsBySev.medium}</span>
-            <span className="text-slate-400">低危 {findingsBySev.low}</span>
+          <CardContent className="flex flex-wrap gap-2.5 text-[10px]">
+            <span className="text-rose-500">critical {findingsBySev.critical}</span>
+            <span className="text-red-400">high {findingsBySev.high}</span>
+            <span className="text-amber-400">medium {findingsBySev.medium}</span>
+            <span className="text-slate-400">low {findingsBySev.low}</span>
           </CardContent>
         </Card>
 
-        {/* 资产节点 */}
+        {/* Asset nodes */}
         <Card className="gap-1">
           <CardHeader className="pb-0">
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <NetworkIcon className="size-3" /> 资产节点
+              <NetworkIcon className="size-3" /> Asset nodes
             </div>
-            <div className="text-2xl font-semibold tabular-nums">
-              {totalAssets}
-            </div>
+            <div className="text-2xl font-semibold tabular-nums">{totalAssets}</div>
           </CardHeader>
-          <CardContent className="text-[10px] text-muted-foreground">
-            跨任务共享
-          </CardContent>
+          <CardContent className="text-[10px] text-muted-foreground">Shared across tasks</CardContent>
         </Card>
 
-        {/* 流量交互 */}
+        {/* Traffic exchanges */}
         <Card className="gap-1">
           <CardHeader className="pb-0">
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <ActivityIcon className="size-3" /> 流量交互
+              <ActivityIcon className="size-3" /> Traffic exchanges
             </div>
-            <div className="text-2xl font-semibold tabular-nums">
-              {traffic.length}
-            </div>
+            <div className="text-2xl font-semibold tabular-nums">{traffic.length}</div>
           </CardHeader>
           <CardContent className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
             {settings?.traffic_capture ? (
               <>
                 <LiveDot />
-                <span>录制中</span>
+                <span>Recording</span>
               </>
             ) : (
-              <span>捕获未开启</span>
+              <span>Capture is off</span>
             )}
           </CardContent>
         </Card>
 
-        {/* LLM 用量 */}
+        {/* LLM usage */}
         <Card className="gap-1">
           <CardHeader className="pb-0">
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-              <ZapIcon className="size-3" /> Token 用量
+              <ZapIcon className="size-3" /> Token usage
             </div>
             <div className="text-2xl font-semibold tabular-nums">
               {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
             </div>
           </CardHeader>
           <CardContent className="text-[10px] text-muted-foreground">
-            入 {fmtTokens(displayedTokens.input)}（含缓存 {fmtTokens(displayedTokens.cacheRead)}）· 出 {fmtTokens(displayedTokens.output)}
+            in {fmtTokens(displayedTokens.input)} (including {fmtTokens(displayedTokens.cacheRead)} cached) - out{" "}
+            {fmtTokens(displayedTokens.output)}
           </CardContent>
         </Card>
       </div>
 
-      {/* ── Row 2: LLM Token 消耗 ── */}
+      {/* -- Row 2: LLM token consumption -- */}
       <Card className="p-4">
         {/* Header */}
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold">
             <ZapIcon className="size-3.5 text-muted-foreground" />
-            LLM Token 消耗
-            <span className="ml-1 text-[10px] font-normal text-muted-foreground">
-              {tasks.length} 个任务累计
+            LLM token consumption
+            {/* The data source switch: old = the activity statistics (including historical tasks), new = the llm_usage metering ledger (more accurate, but only covering the period since it was enabled) */}
+            <div className="ml-1 flex gap-0.5 rounded-md border bg-muted/30 p-0.5">
+              {(
+                [
+                  { v: "old", label: "Old" },
+                  { v: "new", label: "New" },
+                ] as const
+              ).map(({ v, label }) => (
+                <button
+                  type="button"
+                  key={v}
+                  onClick={() => setTokenVersion(v)}
+                  title={
+                    v === "new"
+                      ? "New: from the llm_usage metering ledger, exact per call and including interrupted consumption; it only covers the data since it was enabled"
+                      : "Old: from the activity statistics (including historical tasks); interrupted consumption is not counted and it cannot be broken down by model"
+                  }
+                  className={cn(
+                    "rounded px-2 py-0.5 text-[9px] font-medium transition-colors",
+                    tokenVersion === v
+                      ? "bg-background text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="text-[10px] font-normal text-muted-foreground">
+              {tokenVersion === "new" ? "llm_usage" : "activity"}
             </span>
           </div>
           {/* Profile tabs */}
           <div className="flex flex-wrap items-center gap-1">
             <button
+              type="button"
               onClick={() => setTokenTab("all")}
               className={cn(
                 "rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
@@ -573,14 +637,15 @@ export default function DashboardPage() {
                   : "bg-muted/30 text-muted-foreground hover:text-foreground",
               )}
             >
-              全部
+              All
             </button>
             {llmProfiles.map((p) => {
               const key = Number(p.id);
               const hasData = tokenByProfile.has(key) || (p.is_default && tokenByProfile.has(defaultProfileId));
-              const resolvedKey = tokenByProfile.has(key) ? key : (p.is_default ? defaultProfileId : key);
+              const resolvedKey = tokenByProfile.has(key) ? key : p.is_default ? defaultProfileId : key;
               return (
                 <button
+                  type="button"
                   key={p.id}
                   onClick={() => setTokenTab(resolvedKey)}
                   className={cn(
@@ -593,13 +658,15 @@ export default function DashboardPage() {
                 >
                   {p.name}
                   {p.is_default && (
-                    <span className={cn(
-                      "rounded px-1 py-0 text-[8px]",
-                      tokenTab === resolvedKey
-                        ? "bg-background/20 text-background"
-                        : "bg-emerald-500/20 text-emerald-400",
-                    )}>
-                      默认
+                    <span
+                      className={cn(
+                        "rounded px-1 py-0 text-[8px]",
+                        tokenTab === resolvedKey
+                          ? "bg-background/20 text-background"
+                          : "bg-emerald-500/20 text-emerald-400",
+                      )}
+                    >
+                      Default
                     </span>
                   )}
                 </button>
@@ -610,38 +677,48 @@ export default function DashboardPage() {
 
         {/* Body: metrics left + bar chart right */}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-[220px_1fr]">
-
           {/* Left: key metrics */}
           <div className="flex flex-col gap-4">
             {/* Total */}
             <div>
-              <div className="text-[10px] text-muted-foreground">合计 (输入+输出)</div>
+              <div className="text-[10px] text-muted-foreground">Total (input + output)</div>
               <div className="mt-0.5 text-3xl font-bold tabular-nums tracking-tight">
                 {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
               </div>
-              <div className="mt-0.5 text-[10px] text-muted-foreground">
-                {displayedTokens.taskCount} 个任务
-              </div>
+              <div className="mt-0.5 text-[10px] text-muted-foreground">{displayedTokens.taskCount} tasks</div>
             </div>
 
             {/* Per-type bars */}
             <div className="space-y-3">
               {(() => {
-                // input 已含缓存；拆成不重叠三段：未命中输入 + 缓存命中 + 输出 = 总量。
+                // input already includes the cache; split into three non-overlapping parts: the input that missed + the cache hits + the output = the total.
                 const total = displayedTokens.input + displayedTokens.output;
                 return [
-                  { label: "输入(未命中)", value: displayedTokens.input - displayedTokens.cacheRead, barColor: dailyTrendConfig.input.color!,     text: "text-blue-400" },
-                  { label: "缓存命中",     value: displayedTokens.cacheRead,                          barColor: dailyTrendConfig.cacheRead.color!, text: "text-emerald-400" },
-                  { label: "输出",         value: displayedTokens.output,                             barColor: dailyTrendConfig.output.color!,    text: "text-violet-400" },
+                  {
+                    label: "Input (missed)",
+                    value: displayedTokens.input - displayedTokens.cacheRead,
+                    barColor: dailyTrendConfig.input.color!,
+                    text: "text-blue-400",
+                  },
+                  {
+                    label: "Cache hits",
+                    value: displayedTokens.cacheRead,
+                    barColor: dailyTrendConfig.cacheRead.color!,
+                    text: "text-emerald-400",
+                  },
+                  {
+                    label: "Output",
+                    value: displayedTokens.output,
+                    barColor: dailyTrendConfig.output.color!,
+                    text: "text-violet-400",
+                  },
                 ].map(({ label, value, barColor, text }) => {
                   const pct = total > 0 ? (value / total) * 100 : 0;
                   return (
                     <div key={label}>
                       <div className="mb-1 flex items-center justify-between text-[10px]">
                         <span className="text-muted-foreground">{label}</span>
-                        <span className={cn("font-mono font-semibold tabular-nums", text)}>
-                          {fmtTokens(value)}
-                        </span>
+                        <span className={cn("font-mono font-semibold tabular-nums", text)}>{fmtTokens(value)}</span>
                       </div>
                       <div className="h-1.5 overflow-hidden rounded-full bg-muted">
                         <div
@@ -657,13 +734,15 @@ export default function DashboardPage() {
 
             {/* Cache hit rate */}
             {(() => {
-              // input 已含缓存 → 命中率 = 缓存命中 / 总输入。
+              // input already includes the cache -> hit rate = the cache hits / the total input.
               const denominator = displayedTokens.input;
               const hitPct = denominator > 0 ? Math.round((displayedTokens.cacheRead / denominator) * 100) : 0;
               return (
                 <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2 text-[10px]">
-                  <span className="text-muted-foreground">缓存命中率</span>
-                  <span className={cn("font-semibold tabular-nums", hitPct > 50 ? "text-emerald-400" : "text-amber-400")}>
+                  <span className="text-muted-foreground">Cache hit rate</span>
+                  <span
+                    className={cn("font-semibold tabular-nums", hitPct > 50 ? "text-emerald-400" : "text-amber-400")}
+                  >
                     {hitPct}%
                   </span>
                 </div>
@@ -686,14 +765,17 @@ export default function DashboardPage() {
                 ))}
               </div>
               <div className="flex gap-0.5 rounded-md border bg-muted/30 p-0.5">
-                {([
-                  { days: 7,   label: "7天" },
-                  { days: 30,  label: "30天" },
-                  { days: 90,  label: "3月" },
-                  { days: 180, label: "6月" },
-                  { days: 365, label: "一年" },
-                ] as const).map(({ days, label }) => (
+                {(
+                  [
+                    { days: 7, label: "7d" },
+                    { days: 30, label: "30d" },
+                    { days: 90, label: "3mo" },
+                    { days: 180, label: "6mo" },
+                    { days: 365, label: "1y" },
+                  ] as const
+                ).map(({ days, label }) => (
                   <button
+                    type="button"
                     key={days}
                     onClick={() => setTokenDays(days)}
                     className={cn(
@@ -710,16 +792,15 @@ export default function DashboardPage() {
             </div>
 
             {dailyTokenData.length === 0 ? (
-              <div className="flex flex-1 items-center justify-center rounded-lg border bg-muted/10 text-xs text-muted-foreground" style={{ minHeight: 180 }}>
-                暂无数据
+              <div
+                className="flex flex-1 items-center justify-center rounded-lg border bg-muted/10 text-xs text-muted-foreground"
+                style={{ minHeight: 180 }}
+              >
+                No data yet
               </div>
             ) : (
               <ChartContainer config={dailyTrendConfig} className="h-[200px] w-full">
-                <BarChart
-                  data={dailyTokenData}
-                  margin={{ top: 4, right: 4, bottom: 0, left: 0 }}
-                  maxBarSize={40}
-                >
+                <BarChart data={dailyTokenData} margin={{ top: 4, right: 4, bottom: 0, left: 0 }} maxBarSize={40}>
                   <CartesianGrid vertical={false} />
                   <XAxis
                     dataKey="date"
@@ -743,17 +824,18 @@ export default function DashboardPage() {
                         indicator="line"
                         formatter={(value, name) => (
                           <div className="flex w-full items-center justify-between gap-4">
-                            <span>{(dailyTrendConfig as Record<string, { label: string }>)[String(name)]?.label ?? String(name)}</span>
-                            <span className="font-mono font-semibold tabular-nums">
-                              {fmtTokens(Number(value))}
+                            <span>
+                              {(dailyTrendConfig as Record<string, { label: string }>)[String(name)]?.label ??
+                                String(name)}
                             </span>
+                            <span className="font-mono font-semibold tabular-nums">{fmtTokens(Number(value))}</span>
                           </div>
                         )}
                       />
                     }
                   />
-                  <Bar dataKey="input"     stackId="1" fill="var(--color-input)"     radius={[0, 0, 0, 0]} />
-                  <Bar dataKey="output"    stackId="1" fill="var(--color-output)"    radius={[0, 0, 0, 0]} />
+                  <Bar dataKey="input" stackId="1" fill="var(--color-input)" radius={[0, 0, 0, 0]} />
+                  <Bar dataKey="output" stackId="1" fill="var(--color-output)" radius={[0, 0, 0, 0]} />
                   <Bar dataKey="cacheRead" stackId="1" fill="var(--color-cacheRead)" radius={[4, 4, 0, 0]} />
                 </BarChart>
               </ChartContainer>
@@ -762,51 +844,43 @@ export default function DashboardPage() {
         </div>
       </Card>
 
-      {/* ── Row 3: 活动流 | 发现 ── */}
+      {/* -- Row 3: the activity stream | the findings -- */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-
-        {/* 活动流 */}
+        {/* The activity stream */}
         <Card className="p-4">
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs font-semibold">
               <ActivityIcon className="size-3.5 text-muted-foreground" />
-              活动流
+              Activity stream
             </div>
             <div className="flex items-center gap-2">
               <span className="text-[10px] text-muted-foreground">
-                {activity.filter((a) => a.kind !== "usage").length} 条事件
+                {activity.filter((a) => a.kind !== "usage").length} events
               </span>
               <Link
                 href="/function/tasks"
                 className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
               >
-                查看任务 <ArrowUpRightIcon className="size-3" />
+                View the tasks <ArrowUpRightIcon className="size-3" />
               </Link>
             </div>
           </div>
 
           <div className="mb-2.5 flex flex-wrap gap-1.5">
-            {(["tool_use", "tool_result", "text", "thinking", "result"] as const).map(
-              (kind) => {
-                const count = activity.filter((a) => a.kind === kind).length;
-                if (count === 0) return null;
-                return (
-                  <span
-                    key={kind}
-                    className="rounded border bg-muted/20 px-1.5 py-0.5 text-[9px] text-muted-foreground"
-                  >
-                    {kind} <strong className="text-foreground/70">{count}</strong>
-                  </span>
-                );
-              },
-            )}
+            {(["tool_use", "tool_result", "text", "thinking", "result"] as const).map((kind) => {
+              const count = activity.filter((a) => a.kind === kind).length;
+              if (count === 0) return null;
+              return (
+                <span key={kind} className="rounded border bg-muted/20 px-1.5 py-0.5 text-[9px] text-muted-foreground">
+                  {kind} <strong className="text-foreground/70">{count}</strong>
+                </span>
+              );
+            })}
           </div>
 
           <div className="divide-y">
             {recentActivity.length === 0 ? (
-              <div className="py-4 text-center text-xs text-muted-foreground">
-                暂无活动记录
-              </div>
+              <div className="py-4 text-center text-xs text-muted-foreground">No activity recorded</div>
             ) : (
               recentActivity.map((a) => (
                 <div key={a.seq} className="flex gap-2.5 py-2">
@@ -820,20 +894,13 @@ export default function DashboardPage() {
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="text-[11px] font-medium">{kindLabel(a)}</div>
-                    <div className="mt-0.5 truncate text-[10px] text-muted-foreground">
-                      {a.summary}
-                    </div>
+                    <div className="mt-0.5 truncate text-[10px] text-muted-foreground">{a.summary}</div>
                   </div>
                   <div className="shrink-0 text-right">
-                    <Badge
-                      variant="outline"
-                      className="px-1.5 py-0 text-[9px] text-muted-foreground"
-                    >
+                    <Badge variant="outline" className="px-1.5 py-0 text-[9px] text-muted-foreground">
                       {a.kind}
                     </Badge>
-                    <div className="mt-0.5 text-[9px] tabular-nums text-muted-foreground">
-                      {fmtRel(a.ts)}
-                    </div>
+                    <div className="mt-0.5 text-[9px] tabular-nums text-muted-foreground">{fmtRel(a.ts)}</div>
                   </div>
                 </div>
               ))
@@ -841,26 +908,24 @@ export default function DashboardPage() {
           </div>
         </Card>
 
-        {/* 发现 */}
+        {/* The findings */}
         <Card className="p-4">
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs font-semibold">
               <BugIcon className="size-3.5 text-muted-foreground" />
-              发现
+              Findings
             </div>
             <Link
               href="/function/findings"
               className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
             >
-              全部 <ArrowUpRightIcon className="size-3" />
+              All <ArrowUpRightIcon className="size-3" />
             </Link>
           </div>
 
           <div className="divide-y">
             {recentFindings.length === 0 ? (
-              <div className="py-4 text-center text-xs text-muted-foreground">
-                暂无发现
-              </div>
+              <div className="py-4 text-center text-xs text-muted-foreground">No finding yet</div>
             ) : (
               recentFindings.map((f) => (
                 <div key={f.id} className="flex items-start gap-2 py-2">
@@ -873,18 +938,14 @@ export default function DashboardPage() {
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-[11px] font-semibold">{f.vulnclass}</span>
                       {f.task_description && (
-                        <span className="truncate text-[10px] text-muted-foreground">
-                          {f.task_description}
-                        </span>
+                        <span className="truncate text-[10px] text-muted-foreground">{f.task_description}</span>
                       )}
                     </div>
                     <div className="mt-0.5 line-clamp-2 text-[10px] leading-snug text-muted-foreground">
                       {f.summary}
                     </div>
                   </div>
-                  <span className="shrink-0 text-[9px] tabular-nums text-muted-foreground">
-                    {fmtRel(f.ts)}
-                  </span>
+                  <span className="shrink-0 text-[9px] tabular-nums text-muted-foreground">{fmtRel(f.ts)}</span>
                 </div>
               ))
             )}
@@ -892,71 +953,52 @@ export default function DashboardPage() {
         </Card>
       </div>
 
-      {/* ── Row 4: 任务表格 ── */}
+      {/* -- Row 4: the task table -- */}
       <Card className="overflow-hidden p-0">
         <div className="flex items-center justify-between border-b px-4 py-3">
           <div className="flex items-center gap-1.5 text-xs font-semibold">
             <ClockIcon className="size-3.5 text-muted-foreground" />
-            任务
+            Tasks
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-[10px] text-muted-foreground">
-              {tasks.length} 个任务
-            </span>
+            <span className="text-[10px] text-muted-foreground">{tasks.length} tasks</span>
             <Link
               href="/function/tasks"
               className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
             >
-              全部 <ArrowUpRightIcon className="size-3" />
+              All <ArrowUpRightIcon className="size-3" />
             </Link>
           </div>
         </div>
         <table className="w-full border-collapse text-xs">
           <thead>
             <tr className="border-b">
-              {["任务", "状态", "引擎", "目标进度", "在途", "最近活动"].map(
-                (h) => (
-                  <th
-                    key={h}
-                    className="px-4 py-2 text-left text-[9px] font-semibold uppercase tracking-widest text-muted-foreground first:pl-4"
-                  >
-                    {h}
-                  </th>
-                ),
-              )}
+              {["Task", "Status", "Engine", "Goal progress", "In flight", "Last activity"].map((h) => (
+                <th
+                  key={h}
+                  className="px-4 py-2 text-left text-[9px] font-semibold uppercase tracking-widest text-muted-foreground first:pl-4"
+                >
+                  {h}
+                </th>
+              ))}
             </tr>
           </thead>
           <tbody>
             {sortedTasks.length === 0 ? (
               <tr>
-                <td
-                  colSpan={6}
-                  className="px-4 py-6 text-center text-xs text-muted-foreground"
-                >
-                  暂无任务
+                <td colSpan={6} className="px-4 py-6 text-center text-xs text-muted-foreground">
+                  No task yet
                 </td>
               </tr>
             ) : (
               sortedTasks.map((t) => {
-                const goalsPct = t.goals_total
-                  ? Math.round(((t.goals_met ?? 0) / t.goals_total) * 100)
-                  : null;
+                const goalsPct = t.goals_total ? Math.round(((t.goals_met ?? 0) / t.goals_total) * 100) : null;
                 return (
-                  <tr
-                    key={t.id}
-                    className="border-b last:border-0 transition-colors hover:bg-muted/30"
-                  >
+                  <tr key={t.id} className="border-b last:border-0 transition-colors hover:bg-muted/30">
                     <td className="max-w-xs px-4 py-3">
-                      <Link
-                        href={`/function/tasks/detail?id=${t.id}`}
-                        className="group flex flex-col"
-                      >
-                        <span className="truncate font-medium group-hover:underline">
-                          {t.description}
-                        </span>
-                        <span className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">
-                          {t.id}
-                        </span>
+                      <Link href={`/function/tasks/detail?id=${t.id}`} className="group flex flex-col">
+                        <span className="truncate font-medium group-hover:underline">{t.description}</span>
+                        <span className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">{t.id}</span>
                       </Link>
                     </td>
                     <td className="px-4 py-3">
@@ -982,7 +1024,7 @@ export default function DashboardPage() {
                       )}
                     </td>
                     <td className="px-4 py-3 tabular-nums">
-                      {t.in_flight ?? 0 > 0 ? (
+                      {(t.in_flight ?? 0) > 0 ? (
                         <span className="font-semibold">{t.in_flight}</span>
                       ) : (
                         <span className="text-muted-foreground">—</span>
@@ -999,19 +1041,16 @@ export default function DashboardPage() {
         </table>
       </Card>
 
-      {/* ── Row 5: 资产分布 | 流量状态码 | 拦截 & 待审批 ── */}
+      {/* -- Row 5: the asset breakdown | the traffic status codes | interception and pending approvals -- */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-
-        {/* 资产分布 */}
+        {/* The asset breakdown */}
         <Card className="p-4">
-          <SectionTitle icon={NetworkIcon} sub="按类型">
-            资产分布
+          <SectionTitle icon={NetworkIcon} sub="by type">
+            Asset breakdown
           </SectionTitle>
 
           {assetByType.length === 0 ? (
-            <div className="py-6 text-center text-xs text-muted-foreground">
-              暂无资产数据
-            </div>
+            <div className="py-6 text-center text-xs text-muted-foreground">No asset data yet</div>
           ) : (
             <div className="flex flex-col gap-2">
               {assetByType.map(([type, count]) => (
@@ -1031,49 +1070,35 @@ export default function DashboardPage() {
             </div>
           )}
 
-          <div className="mt-3 border-t pt-3 text-[10px] text-muted-foreground">
-            共 {totalAssets} 节点
-          </div>
+          <div className="mt-3 border-t pt-3 text-[10px] text-muted-foreground">{totalAssets} nodes in total</div>
         </Card>
 
-        {/* 流量状态码 */}
+        {/* The traffic status codes */}
         <Card className="p-4">
-          <SectionTitle icon={ActivityIcon} sub={`${traffic.length} 次请求`}>
-            流量状态码
+          <SectionTitle icon={ActivityIcon} sub={`${traffic.length} requests`}>
+            Traffic status codes
           </SectionTitle>
 
           {/* bar chart */}
           {trafficByCodes.length === 0 ? (
-            <div className="py-6 text-center text-xs text-muted-foreground">
-              暂无流量数据
-            </div>
+            <div className="py-6 text-center text-xs text-muted-foreground">No traffic data yet</div>
           ) : (
             <>
               <div className="mb-3 flex items-end gap-2" style={{ height: 52 }}>
                 {trafficByCodes.map(({ code, n }) => (
                   <div key={code} className="flex flex-1 flex-col items-center gap-1">
-                    <span className="text-[9px] tabular-nums text-muted-foreground">
-                      {n}
-                    </span>
+                    <span className="text-[9px] tabular-nums text-muted-foreground">{n}</span>
                     <div
-                      className={cn(
-                        "w-full min-h-1 rounded-sm",
-                        statusBg(code),
-                        "opacity-80",
-                      )}
+                      className={cn("w-full min-h-1 rounded-sm", statusBg(code), "opacity-80")}
                       style={{ height: Math.max(4, (n / trafficMax) * 36) }}
                     />
-                    <span className={cn("text-[9px] font-mono", statusColor(code))}>
-                      {code}
-                    </span>
+                    <span className={cn("text-[9px] font-mono", statusColor(code))}>{code}</span>
                   </div>
                 ))}
               </div>
 
               <div className="border-t pt-2.5">
-                <div className="mb-1.5 text-[10px] text-muted-foreground">
-                  最近请求
-                </div>
+                <div className="mb-1.5 text-[10px] text-muted-foreground">Recent requests</div>
                 <div className="flex flex-col gap-1.5">
                   {recentTraffic.map((e) => (
                     <div key={e.id} className="flex items-center gap-1.5 text-[10px]">
@@ -1091,14 +1116,7 @@ export default function DashboardPage() {
                         {e.host}
                         {e.url.replace(/^https?:\/\/[^/]+/, "").substring(0, 30)}
                       </span>
-                      <span
-                        className={cn(
-                          "shrink-0 font-mono text-[9px]",
-                          statusColor(e.status),
-                        )}
-                      >
-                        {e.status}
-                      </span>
+                      <span className={cn("shrink-0 font-mono text-[9px]", statusColor(e.status))}>{e.status}</span>
                     </div>
                   ))}
                 </div>
@@ -1107,13 +1125,13 @@ export default function DashboardPage() {
           )}
         </Card>
 
-        {/* 系统状态 & 待审批 */}
+        {/* The system state and the pending approvals */}
         <Card className="p-4">
-          <SectionTitle icon={ShieldCheckIcon}>系统状态</SectionTitle>
+          <SectionTitle icon={ShieldCheckIcon}>System state</SectionTitle>
 
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2">
-              <div className="text-[10px] text-muted-foreground">LLM 配置</div>
+              <div className="text-[10px] text-muted-foreground">LLM configuration</div>
               <Badge
                 variant="outline"
                 className={cn(
@@ -1123,12 +1141,12 @@ export default function DashboardPage() {
                     : "border-red-500/30 bg-red-500/10 text-red-400",
                 )}
               >
-                {stats?.llm_configured ? "已配置" : "未配置"}
+                {stats?.llm_configured ? "Configured" : "Not configured"}
               </Badge>
             </div>
 
             <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2">
-              <div className="text-[10px] text-muted-foreground">流量捕获</div>
+              <div className="text-[10px] text-muted-foreground">Traffic capture</div>
               <Badge
                 variant="outline"
                 className={cn(
@@ -1138,13 +1156,13 @@ export default function DashboardPage() {
                     : "text-muted-foreground",
                 )}
               >
-                {settings?.traffic_capture ? "开启" : "关闭"}
+                {settings?.traffic_capture ? "On" : "Off"}
               </Badge>
             </div>
 
             {activeProfile && (
               <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2">
-                <div className="text-[10px] text-muted-foreground">激活模型</div>
+                <div className="text-[10px] text-muted-foreground">Active model</div>
                 <span className="font-mono text-[10px]">{activeProfile.model}</span>
               </div>
             )}
@@ -1153,9 +1171,7 @@ export default function DashboardPage() {
           {/* pending approvals */}
           {pendingCount > 0 && (
             <div className="mt-3">
-              <div className="mb-1.5 text-[10px] font-medium text-amber-400">
-                待审批 ({pendingCount})
-              </div>
+              <div className="mb-1.5 text-[10px] font-medium text-amber-400">Pending approvals ({pendingCount})</div>
               <div className="flex flex-col gap-1.5">
                 {pending.slice(0, 3).map((p) => (
                   <Link
@@ -1165,9 +1181,7 @@ export default function DashboardPage() {
                   >
                     <div className="min-w-0">
                       <div className="text-[10px] font-medium">{p.tool_name}</div>
-                      <div className="text-[9px] text-muted-foreground">
-                        {p.agent_name}
-                      </div>
+                      <div className="text-[9px] text-muted-foreground">{p.agent_name}</div>
                     </div>
                     <ArrowUpRightIcon className="size-3 shrink-0 text-amber-400" />
                   </Link>
@@ -1177,7 +1191,7 @@ export default function DashboardPage() {
                     href="/system/intercept/approvals"
                     className="text-center text-[10px] text-muted-foreground hover:text-foreground"
                   >
-                    还有 {pendingCount - 3} 条…
+                    {pendingCount - 3} more...
                   </Link>
                 )}
               </div>
@@ -1187,7 +1201,7 @@ export default function DashboardPage() {
           {pendingCount === 0 && (
             <div className="mt-3 rounded-lg border bg-muted/10 px-3 py-3 text-center text-[10px] text-muted-foreground">
               <ShieldCheckIcon className="mx-auto mb-1 size-4 text-emerald-500/50" />
-              无待审批拦截
+              No pending interception
             </div>
           )}
         </Card>

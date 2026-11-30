@@ -1,20 +1,22 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 
 import { usePathname } from "next/navigation";
 
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
-import { cn } from "@/lib/utils";
 import { useCurrentUser } from "@/hooks/use-current-user";
+import { api } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
 import { AccountSwitcher } from "./sidebar/account-switcher";
 import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
+import { UpdateBadge } from "./update-badge";
 
-// 任务详情页保持原样：它自带头部/Tabs 与内边距，这里不再叠加全局头部和 padding。
+// The task detail page is left as it is: it has its own header/tabs and padding, so the global header and padding are not stacked on top here.
 function isFullBleed(pathname: string) {
   const p = (() => {
     try {
@@ -23,12 +25,23 @@ function isFullBleed(pathname: string) {
       return pathname;
     }
   })();
-  return p.startsWith("/function/tasks/");
+// A static export turns trailingSlash on, so the list page's own pathname is "/function/tasks/";
+// the trailing slash is stripped before the prefix check, or the list page would be mistaken for a detail page and lose the global header.
+  const normalized = p.replace(/\/+$/, "");
+  return normalized.startsWith("/function/tasks/");
 }
 
 export function MainContent({ children }: { children: ReactNode }) {
   const currentUser = useCurrentUser();
   const pathname = usePathname();
+  const [version, setVersion] = useState("");
+
+  useEffect(() => {
+    api
+      .health()
+      .then((h) => setVersion((h.version ?? "").replace(/^v(?=\d)/, "")))
+      .catch(() => setVersion(""));
+  }, []);
 
   if (isFullBleed(pathname)) {
     return <>{children}</>;
@@ -52,6 +65,10 @@ export function MainContent({ children }: { children: ReactNode }) {
             <SearchDialog />
           </div>
           <div className="flex items-center gap-2">
+            {version && (
+              <span className="font-medium text-muted-foreground text-xs tabular-nums">Version - {version}</span>
+            )}
+            <UpdateBadge />
             <LayoutControls />
             <ThemeSwitcher />
             <AccountSwitcher users={[currentUser]} />

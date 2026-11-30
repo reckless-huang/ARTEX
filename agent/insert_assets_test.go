@@ -3,9 +3,10 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/RabbITCybErSeC/IMTREX/db"
 )
 
 // testDB opens a DB connection, skipping if PG is unavailable.
@@ -41,7 +42,7 @@ func callInsertAssets(t *testing.T, ts *ToolSet, payload any) map[string]any {
 
 // =====================================================================
 // TestInsertAssetsSubdomainSideEffects
-// 子域名插入 → 自动创建 root_domain + IP 资产，IP 绑定域名
+// Inserting a subdomain -> a root_domain + IP asset are created automatically, with the domain bound to the IP
 // =====================================================================
 func TestInsertAssetsSubdomainSideEffects(t *testing.T) {
 	d := testDB(t)
@@ -110,7 +111,7 @@ func TestInsertAssetsSubdomainSideEffects(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsMultiIPSubdomain
-// 多个 IP 的子域名：所有 IP 都应存入 record_value[]，各自创建 IP 资产
+// A subdomain with several IPs: every IP should be stored in record_value[] and each creates an IP asset
 // =====================================================================
 func TestInsertAssetsMultiIPSubdomain(t *testing.T) {
 	d := testDB(t)
@@ -158,7 +159,7 @@ func TestInsertAssetsMultiIPSubdomain(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsHTTPServiceTechnologies
-// HTTP 服务插入：technologies 存储并可读回；IP 存在时域名和端口写入 IP 资产
+// Inserting an HTTP service: technologies are stored and read back; when the IP exists, the domain and port are written onto the IP asset
 // =====================================================================
 func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 	d := testDB(t)
@@ -241,7 +242,7 @@ func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsOtherService
-// 非 HTTP 服务：c_segment 自动生成，IP 资产含 open_ports 和 bound_domains
+// A non-HTTP service: c_segment is generated automatically and the IP asset carries open_ports and bound_domains
 // =====================================================================
 func TestInsertAssetsOtherService(t *testing.T) {
 	d := testDB(t)
@@ -302,7 +303,7 @@ func TestInsertAssetsOtherService(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsMixedBatch
-// 混合批量插入：一次调用插入多种类型
+// A mixed batch insert: several types inserted in one call
 // =====================================================================
 func TestInsertAssetsMixedBatch(t *testing.T) {
 	d := testDB(t)
@@ -360,7 +361,7 @@ func TestInsertAssetsMixedBatch(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsDedup
-// 幂等写入：同一资产插入两次，返回相同 ID
+// Idempotent writes: inserting the same asset twice returns the same ID
 // =====================================================================
 func TestInsertAssetsDedup(t *testing.T) {
 	d := testDB(t)
@@ -392,5 +393,58 @@ func TestInsertAssetsDedup(t *testing.T) {
 	id1, id2 := getID(out1), getID(out2)
 	if id1 == 0 || id1 != id2 {
 		t.Errorf("dedup: want same ID on double insert, got %v vs %v", id1, id2)
+	}
+}
+
+// =====================================================================
+// TestInsertAssetsRejectsHostnameIPPerItem
+// A batch containing one entry whose ip holds a host name -> only that entry fails while the rest are stored as usual,
+// and the error carries the index and how to correct it, so the agent can fix it itself on the next round.
+// =====================================================================
+func TestInsertAssetsRejectsHostnameIPPerItem(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	ts := NewToolSet(nil, "")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	defer d.Exec(`DELETE FROM assets WHERE ip IN ('198.51.100.23','cdn.badip-test.com') OR domain='badip-test.com'`)
+
+	out := callInsertAssets(t, ts, map[string]any{
+		"assets": []any{
+			map[string]any{"type": "root_domain", "domain": "badip-test.com"},
+			map[string]any{"type": "ip", "ip": "cdn.badip-test.com"},
+			map[string]any{"type": "ip", "ip": "198.51.100.23"},
+		},
+	})
+
+	// The two valid entries must survive the bad one — a whole-batch failure
+	// would make the agent re-send assets that were already fine.
+	results, _ := out["results"].([]any)
+	if len(results) != 2 {
+		t.Fatalf("results=%v, want the 2 valid assets", out["results"])
+	}
+
+	errsRaw, _ := out["errors"].([]any)
+	if len(errsRaw) != 1 {
+		t.Fatalf("errors=%v, want exactly the invalid entry", out["errors"])
+	}
+	entry, _ := errsRaw[0].(map[string]any)
+	if index, _ := entry["index"].(float64); int(index) != 1 {
+		t.Fatalf("error index=%v, want 1", entry["index"])
+	}
+	message, _ := entry["error"].(string)
+	for _, want := range []string{"cdn.badip-test.com", "type=subdomain", "A/AAAA"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("error message %q lacks %q — agent cannot act on it", message, want)
+		}
+	}
+
+	// The rejected value must not have reached the table.
+	var stored int
+	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE ip='cdn.badip-test.com'`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != 0 {
+		t.Fatalf("rejected hostname still stored in assets.ip (%d rows)", stored)
 	}
 }

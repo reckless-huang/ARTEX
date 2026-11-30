@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -18,27 +20,42 @@ import (
 	"text/template"
 	"text/template/parse"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/RabbITCybErSeC/IMTREX/agent"
+	"github.com/RabbITCybErSeC/IMTREX/db"
 )
 
-// reSkillName is the base character-set pattern; validSkillName enforces
-// the full agentskills.io spec rules on top of it.
-var reSkillName = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
-
-// validSkillName checks all agentskills.io name constraints:
-// lowercase alphanumeric + hyphens, 1-64 chars, no leading/trailing/consecutive hyphens.
+// validSkillName checks the agentskills.io name constraints, widened so a skill can
+// also be named in Chinese (or any other script): ASCII must stay lowercase
+// alphanumeric + hyphens, while non-ASCII letters/digits are accepted as-is.
+// 1-64 runes, must start with a letter, no leading/trailing/consecutive hyphens.
+// The name doubles as a directory name under skillDir, so nothing that could carry a
+// path (separators, dots, spaces, control characters) is allowed through.
 func validSkillName(name string) bool {
-	if l := len(name); l == 0 || l > 64 {
+	if name == "" || !utf8.ValidString(name) {
 		return false
 	}
-	if !reSkillName.MatchString(name) {
+	rs := []rune(name)
+	if len(rs) > 64 {
 		return false
 	}
-	if name[len(name)-1] == '-' {
+	isLetter := func(r rune) bool {
+		return (r >= 'a' && r <= 'z') || (r > unicode.MaxASCII && unicode.IsLetter(r))
+	}
+	if !isLetter(rs[0]) || rs[len(rs)-1] == '-' {
 		return false
+	}
+	for _, r := range rs {
+		switch {
+		case isLetter(r), r >= '0' && r <= '9', r == '-':
+		case r > unicode.MaxASCII && unicode.IsDigit(r):
+		default:
+			return false
+		}
 	}
 	return !strings.Contains(name, "--")
 }
@@ -50,7 +67,7 @@ var reAgentKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 // pgReady returns the PG handle, or writes 503 and returns nil if unavailable.
 func (s *Server) pg(w http.ResponseWriter) *db.DB {
 	if s.m.pg == nil {
-		writeErr(w, 503, "管理后台数据源(PostgreSQL)未连接")
+		writeErr(w, 503, "the admin data source (PostgreSQL) is not connected")
 		return nil
 	}
 	return s.m.pg
@@ -65,14 +82,139 @@ func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decod
 
 // ---------- tasks (delete) ----------
 
+const taskDeleteDrainTimeout = 10 * time.Second
+
+func canonicalTaskID(raw string) (string, bool) {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 {
+		return "", false
+	}
+	return strconv.FormatInt(n, 10), true
+}
+
+// beginTaskDelete serializes the delete barrier with pause, resume, admission,
+// and FIFO reconciliation. Every lifecycle path rechecks deleting after taking
+// concMu, so none can commit a contradictory state once this returns.
+func (s *Server) beginTaskDelete(taskID string) bool {
+	s.concMu.Lock()
+	defer s.concMu.Unlock()
+	if s.engine.IsDeleting(taskID) {
+		return false
+	}
+	return s.engine.BeginDelete(taskID)
+}
+
+// abortTaskDelete restores the execution barrier from the committed task row,
+// not from the in-memory state observed before deletion began. Keeping the task
+// paused on an unreadable row is conservative: a later explicit resume can
+// safely recover it without allowing work to escape an uncertain delete.
+func (s *Server) abortTaskDelete(taskID string) {
+	s.concMu.Lock()
+	defer s.concMu.Unlock()
+	keepPaused := true
+	if id, err := strconv.ParseInt(taskID, 10, 64); err == nil && s.m != nil && s.m.pg != nil {
+		if persisted, getErr := s.m.pg.GetTask(id); getErr == nil && persisted != nil {
+			keepPaused = persisted.Paused || persisted.Queued
+		} else if task, ok := s.m.Task(taskID); ok {
+			state := task.lifecycleSnapshot()
+			keepPaused = state.Paused || state.Queued
+			if getErr != nil {
+				log.Printf("[task-delete] task %s failed to read the persisted state, restoring the barrier from the in-memory state: %v", taskID, getErr)
+			}
+		} else if getErr == nil {
+			// The request targeted a task that does not exist. Do not retain a
+			// synthetic pause entry after releasing its temporary delete barrier.
+			keepPaused = false
+		}
+	}
+	s.engine.AbortDelete(taskID, keepPaused)
+}
+
 func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	s.engine.Pause(id) // cancel running loops before removing
-	if err := s.m.DeleteTask(id); err != nil {
+	id, ok := canonicalTaskID(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid task id")
+		return
+	}
+	var opts DeleteTaskOptions
+	if err := decode(r, &opts); err != nil && err != io.EOF {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	if !s.beginTaskDelete(id) {
+		writeErr(w, http.StatusConflict, "the task is being deleted")
+		return
+	}
+	deleted := false
+	defer func() {
+		if !deleted {
+			s.abortTaskDelete(id)
+		}
+	}()
+
+	// Main-agent runs use a separate context from planner/workers. Cancel it, then
+	// wait until both execution domains have returned before removing transcripts.
+	s.cancelTaskChat(id, agent.AbortTaskDeleted)
+	drainCtx, cancelDrain := context.WithTimeout(r.Context(), taskDeleteDrainTimeout)
+	defer cancelDrain()
+	if err := s.waitTaskQuiescent(drainCtx, id); err != nil {
+		writeErr(w, http.StatusConflict, "the task still has running agents, so the deletion was cancelled")
+		return
+	}
+
+	if err := s.drainTaskSideQuestions(drainCtx, id); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	result, err := s.m.DeleteTask(id, opts)
+	if err != nil {
+		var committed *taskDeleteCommittedError
+		if errors.As(err, &committed) {
+			// PostgreSQL is already gone. Complete runtime teardown and return the
+			// auditable counts together with the post-commit cleanup warning.
+			s.engine.StopTask(id)
+			s.taskAgentMu.Lock()
+			delete(s.taskAgents, id)
+			s.taskAgentMu.Unlock()
+			deleted = true
+			writeCommittedTaskDelete(w, result, err)
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"deleted": id})
+	// Manager has removed the task from the registry, so no new API operation can
+	// resolve it. Now stop and join every task-owned Engine goroutine and clear its
+	// lifecycle maps before releasing the delete barrier.
+	s.engine.StopTask(id)
+	s.taskAgentMu.Lock()
+	delete(s.taskAgents, id)
+	s.taskAgentMu.Unlock()
+	deleted = true
+	writeJSON(w, 200, result)
+}
+
+func writeCommittedTaskDelete(w http.ResponseWriter, result DeleteTaskResult, err error) {
+	result.CleanupWarning = err.Error()
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) waitTaskQuiescent(ctx context.Context, taskID string) error {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		s.chatMu.Lock()
+		chatBusy := s.chatBusy[taskID]
+		s.chatMu.Unlock()
+		if s.engine.inflightCount(taskID) == 0 && !chatBusy {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // ---------- agents ----------
@@ -113,15 +255,15 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Key, req.Name = strings.TrimSpace(req.Key), strings.TrimSpace(req.Name)
 	if !reAgentKey.MatchString(req.Key) {
-		writeErr(w, 400, "key 需小写字母开头，仅含小写字母/数字/下划线")
+		writeErr(w, 400, "key must start with a lowercase letter and contain only lowercase letters/digits/underscores")
 		return
 	}
 	if req.Name == "" {
-		writeErr(w, 400, "名称不能为空")
+		writeErr(w, 400, "the name must not be empty")
 		return
 	}
 	if exist, _ := pg.GetAgentByKey(req.Key); exist != nil {
-		writeErr(w, 409, "该 key 已存在")
+		writeErr(w, 409, "that key already exists")
 		return
 	}
 	a, err := pg.CreateAgent(req.Key, req.Name, req.Description)
@@ -131,7 +273,7 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	// starter prompt so the editor shows something editable from the start.
 	if err := pg.SeedPromptIfEmpty(a.ID, agent.DefaultAssistantPrompt); err != nil {
-		log.Printf("[agents] seed starter prompt for %s 失败: %v", a.Key, err)
+		log.Printf("[agents] failed to seed the starter prompt for %s: %v", a.Key, err)
 	}
 	writeJSON(w, 200, agentDTO(a))
 }
@@ -143,7 +285,7 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.Builtin {
-		writeErr(w, 400, "内置 agent 不可修改名称/描述")
+		writeErr(w, 400, "a builtin agent's name/description cannot be changed")
 		return
 	}
 	var req struct{ Name, Description string }
@@ -153,7 +295,7 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
-		writeErr(w, 400, "名称不能为空")
+		writeErr(w, 400, "the name must not be empty")
 		return
 	}
 	if err := pg.UpdateAgentMeta(a.Key, req.Name, req.Description); err != nil {
@@ -171,7 +313,7 @@ func (s *Server) pgDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.Builtin {
-		writeErr(w, 400, "内置 agent 不可删除")
+		writeErr(w, 400, "a builtin agent cannot be deleted")
 		return
 	}
 	if err := pg.DeleteAgent(a.Key); err != nil {
@@ -179,10 +321,10 @@ func (s *Server) pgDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.RemoveAgentFromToolBindings(a.Key); err != nil {
-		log.Printf("[agents] 清理 %s 工具绑定失败: %v", a.Key, err)
+		log.Printf("[agents] failed to clean up %s's tool bindings: %v", a.Key, err)
 	}
 	if err := pg.DeleteTriggersForAgent(a.Key); err != nil {
-		log.Printf("[agents] 清理 %s 触发器失败: %v", a.Key, err)
+		log.Printf("[agents] failed to clean up %s's triggers: %v", a.Key, err)
 	}
 	writeJSON(w, 200, map[string]any{"deleted": a.Key})
 }
@@ -211,24 +353,53 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// run_seconds is optional (pointer) so omitting it leaves the stored value
-	// untouched rather than resetting it to 0/unlimited.
+	// All fields optional (pointers) so a partial patch (e.g. the triggers tab sending
+	// only trigger_* fields) leaves the untouched settings alone instead of resetting
+	// max_turns/run_seconds to 0.
 	var req struct {
-		MaxTurns         int   `json:"max_turns"`
+		MaxTurns         *int  `json:"max_turns"`
 		RunSeconds       *int  `json:"run_seconds"`
 		WebSearch        *bool `json:"web_search"`
 		InteractiveShell *bool `json:"interactive_shell"`
+		// llm_profile_id is tri-state: the field absent = leave it alone; an explicit null = unbind (follow the task/global); a number = bind that profile.
+		LLMProfileID json.RawMessage `json:"llm_profile_id"`
+		// The P3 post-trigger policy (all three are optional together; providing any one writes the whole set, and providing none leaves it alone).
+		TriggerRunMode     *string `json:"trigger_run_mode"`
+		TriggerMergeMode   *string `json:"trigger_merge_mode"`
+		TriggerMaxParallel *int    `json:"trigger_max_parallel"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if req.MaxTurns < 0 {
-		req.MaxTurns = 0
+	profileChanged := false
+	if req.LLMProfileID != nil { // key present (a number or null)
+		var id *int64
+		if err := json.Unmarshal(req.LLMProfileID, &id); err != nil {
+			writeErr(w, 400, "llm_profile_id is malformed")
+			return
+		}
+		if id != nil { // binding: check the target profile is valid
+			if _, ok := s.loadProfileConfig(*id); !ok {
+				writeErr(w, 400, "the specified LLM configuration does not exist or is invalid")
+				return
+			}
+		}
+		if err := pg.SetAgentLLMProfile(a.Key, id); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		profileChanged = true
 	}
-	if err := pg.SetAgentMaxTurns(a.Key, req.MaxTurns); err != nil {
-		writeErr(w, 500, err.Error())
-		return
+	if req.MaxTurns != nil {
+		mt := *req.MaxTurns
+		if mt < 0 {
+			mt = 0
+		}
+		if err := pg.SetAgentMaxTurns(a.Key, mt); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
 	}
 	if req.RunSeconds != nil {
 		rs := *req.RunSeconds
@@ -252,14 +423,43 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// rebuild the live agents so the new max_turns/run_seconds apply without a restart.
+	// The P3 trigger policy: all three are written as one group (SetAgentTriggerBehavior writes three columns at once), with any
+	// missing field back-filled from the current stored value, so passing one does not overwrite the other two with defaults.
+	if req.TriggerRunMode != nil || req.TriggerMergeMode != nil || req.TriggerMaxParallel != nil {
+		runMode, mergeMode, maxPar := a.TriggerRunMode, a.TriggerMergeMode, a.TriggerMaxParallel
+		if req.TriggerRunMode != nil {
+			runMode = *req.TriggerRunMode
+		}
+		if req.TriggerMergeMode != nil {
+			mergeMode = *req.TriggerMergeMode
+		}
+		if req.TriggerMaxParallel != nil {
+			maxPar = *req.TriggerMaxParallel
+		}
+		if err := pg.SetAgentTriggerBehavior(a.Key, runMode, mergeMode, maxPar); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	// an agent's LLM binding change also invalidates pinned-task / per-profile caches
+	// so their next round re-resolves each agent's bound model.
+	if profileChanged {
+		s.invalidateProfileAgents()
+	}
+	// Task bundles capture operational Agent settings (turn/time budgets, tools,
+	// web search). Rebuild them even when no global profile is configured.
+	s.invalidateTaskAgents()
+	// rebuild the live agents so the new max_turns/run_seconds/binding apply without a restart.
 	s.cfgMu.Lock()
 	cfg, on := s.llmCfg, s.llmOn
 	s.cfgMu.Unlock()
 	if on {
 		_ = s.applyLLM(cfg)
 	}
-	resp := map[string]any{"ok": true, "max_turns": req.MaxTurns}
+	resp := map[string]any{"ok": true}
+	if req.MaxTurns != nil {
+		resp["max_turns"] = *req.MaxTurns
+	}
 	if req.RunSeconds != nil {
 		resp["run_seconds"] = *req.RunSeconds
 	}
@@ -273,6 +473,7 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	cur, _ := pg.CurrentPrompt(a.ID)
 	vars, _ := pg.PromptVars(a.ID)
+	vars = withGlobalVars(vars)
 	vers, _ := pg.ListPromptVersions(a.ID)
 	if vers == nil {
 		vers = []db.PromptVersion{}
@@ -282,14 +483,24 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 	if sk == nil {
 		sk = []string{}
 	}
+	// The optional LLM configuration list (id/name/model/whether it is the default), for the frontend's "default model" dropdown; the current binding is in agent.llm_profile_id.
+	profs, _ := pg.ListProfiles()
+	llmProfiles := make([]map[string]any, 0, len(profs))
+	for _, p := range profs {
+		llmProfiles = append(llmProfiles, map[string]any{
+			"id": p.ID, "name": p.Name, "model": p.Model, "is_default": p.IsDefault,
+		})
+	}
 	writeJSON(w, 200, map[string]any{
 		"agent": agentDTO(a), "prompt": cur, "variables": vars, "versions": vers,
-		"visibility":               map[string]any{"mcp": mcp, "skill": sk},
-		"wrapup_prompt":            a.WrapupPrompt,                  // 已保存的收尾提示词(空=用内置默认)
-		"wrapup_default":           agent.WrapupDefault(a.Key),      // 内置默认(供占位/恢复默认)
-		"wrapup_max_turns":         a.WrapupMaxTurns,                // 已保存的收尾轮数(0=用内置默认)
-		"wrapup_max_turns_default": agent.WrapupTurnsDefault(a.Key), // 内置默认轮数(供 "0=默认N" 提示)
-		// 任务级超时收尾词(仅 worker/planner 有内置默认;task_timeout_supported 供前端决定是否显示该分区)
+		"visibility":   map[string]any{"mcp": mcp, "skill": sk},
+		"llm_profiles": llmProfiles, // the bindable LLM configuration candidates
+
+		"wrapup_prompt":            a.WrapupPrompt,                  // the saved wrap-up prompt (empty = use the builtin default)
+		"wrapup_default":           agent.WrapupDefault(a.Key),      // the builtin default (for the placeholder / restore default)
+		"wrapup_max_turns":         a.WrapupMaxTurns,                // the saved wrap-up turn count (0 = use the builtin default)
+		"wrapup_max_turns_default": agent.WrapupTurnsDefault(a.Key), // the builtin default turn count (for the "0 = default N" hint)
+		// The task-level timeout wrap-up wording (only worker/planner have a builtin default; task_timeout_supported tells the frontend whether to show that section)
 		"task_timeout_wrapup_supported":         agent.TaskTimeoutWrapupDefault(a.Key) != "",
 		"task_timeout_wrapup_prompt":            a.TaskTimeoutWrapupPrompt,
 		"task_timeout_wrapup_default":           agent.TaskTimeoutWrapupDefault(a.Key),
@@ -309,7 +520,7 @@ func (s *Server) pgSavePrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vars, _ := pg.PromptVars(a.ID)
-	if bad := validateTemplate(body.Template, vars); bad != "" {
+	if bad := validateTemplate(body.Template, withGlobalVars(vars)); bad != "" {
 		writeErr(w, 400, bad)
 		return
 	}
@@ -322,7 +533,7 @@ func (s *Server) pgSavePrompt(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgResetPrompt restores an agent's prompt body to the in-code built-in default
-// (段 [A]). Only built-in agents have a code default; custom agents have none.
+// (section [A]). Only built-in agents have a code default; custom agents have none.
 func (s *Server) pgResetPrompt(w http.ResponseWriter, r *http.Request) {
 	pg, a, ok := s.agentByKey(w, r)
 	if !ok {
@@ -330,7 +541,7 @@ func (s *Server) pgResetPrompt(w http.ResponseWriter, r *http.Request) {
 	}
 	tmpl, has := agent.BuiltinPromptSeeds()[a.Key]
 	if !has {
-		writeErr(w, 400, "该 agent 无内置默认提示词，无法恢复")
+		writeErr(w, 400, "this agent has no builtin default prompt, so it cannot be restored")
 		return
 	}
 	ver, err := pg.ResetPromptToDefault(a.ID, tmpl)
@@ -411,7 +622,7 @@ func (s *Server) pgSaveTaskTimeoutWrapup(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, err.Error())
 		return
 	}
-	turns := a.TaskTimeoutWrapupMaxTurns // 未传则保留原值
+	turns := a.TaskTimeoutWrapupMaxTurns // keep the current value when it is not provided
 	if body.MaxTurns != nil {
 		turns = *body.MaxTurns
 		if turns < 0 {
@@ -465,7 +676,7 @@ func (s *Server) pgPromptVars(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"variables": vars})
+	writeJSON(w, 200, map[string]any{"variables": withGlobalVars(vars)})
 }
 
 func (s *Server) pgPreviewPrompt(w http.ResponseWriter, r *http.Request) {
@@ -482,7 +693,7 @@ func (s *Server) pgPreviewPrompt(w http.ResponseWriter, r *http.Request) {
 	if body.Template == "" {
 		body.Template, _ = pg.CurrentPrompt(a.ID)
 	}
-	rendered, err := renderPrompt(body.Template, vars, body.Sample)
+	rendered, err := renderPrompt(body.Template, withGlobalVars(vars), body.Sample)
 	if err != nil {
 		writeJSON(w, 200, map[string]any{"rendered": "", "error": err.Error()})
 		return
@@ -527,7 +738,7 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// ---------- tools (内置工具目录) ----------
+// ---------- tools (the builtin tool catalog) ----------
 
 func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -541,6 +752,16 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	}
 	if ts == nil {
 		ts = []*db.Tool{}
+	}
+	// Usage is best-effort decoration. Runtime tool resolution keeps using the plain
+	// catalog query, so agent assembly never pays for this aggregate.
+	counts, countErr := pg.ToolUsageCounts()
+	if countErr != nil {
+		log.Printf("[tools] failed to read the call statistics: %v", countErr)
+	} else {
+		for _, tool := range ts {
+			tool.Calls = counts[tool.Key]
+		}
 	}
 	writeJSON(w, 200, map[string]any{"tools": ts})
 }
@@ -561,7 +782,7 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cur == nil {
-		writeErr(w, 404, "工具不存在: "+key)
+		writeErr(w, 404, "tool not found: "+key)
 		return
 	}
 	var body struct {
@@ -583,7 +804,7 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgResetTool overwrites a tool row with its code-defined defaults (description,
-// schema, agent binding) and re-enables it — the explicit "恢复默认" action, since
+// schema, agent binding) and re-enables it — the explicit "restore defaults" action, since
 // startup seeding is first-insert-only and never overwrites edits.
 func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -618,7 +839,7 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
-	writeErr(w, 404, "非内置工具或不存在: "+key)
+	writeErr(w, 404, "not a builtin tool, or it does not exist: "+key)
 }
 
 // ---------- mcp ----------
@@ -662,7 +883,7 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		m.ID = id
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
-			log.Printf("[mcp] %s 添加后工具发现失败: %v", m.Name, derr)
+			log.Printf("[mcp] tool discovery failed after adding %s: %v", m.Name, derr)
 		}
 		cancel()
 	}
@@ -703,13 +924,13 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if target == nil {
-		writeErr(w, 404, "MCP 不存在")
+		writeErr(w, 404, "MCP not found")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if err := s.discoverAndCacheMCP(ctx, target); err != nil {
-		writeErr(w, 502, "工具发现失败："+err.Error())
+		writeErr(w, 502, "tool discovery failed: "+err.Error())
 		return
 	}
 	tools, _ := pg.MCPToolsDetailed(id)
@@ -734,7 +955,7 @@ func (s *Server) pgMCPTools(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"tools": tools})
 }
 
-// ---------- skills (文件系统) ----------
+// ---------- skills (the filesystem) ----------
 
 type skillFileNode struct {
 	Name          string   `json:"name"`
@@ -743,6 +964,12 @@ type skillFileNode struct {
 	Compatibility string   `json:"compatibility,omitempty"`
 	MCPs          []string `json:"mcps,omitempty"`
 	Files         []string `json:"files"`
+	// Usage ledger (db/skill_usage.go). Calls is 0 and LastUsed nil for a skill that
+	// was never invoked — the ledger only has rows for skills agents actually loaded.
+	Calls    int        `json:"calls"`
+	Tasks    int        `json:"tasks"`
+	Agents   []string   `json:"usage_agents"`
+	LastUsed *time.Time `json:"last_used,omitempty"`
 }
 
 func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
@@ -761,13 +988,28 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// Usage is best-effort decoration: a ledger read failure leaves the counts at
+	// zero rather than failing the skill list itself.
+	statBySkill := map[string]db.SkillStat{}
+	if s.m.pg != nil {
+		stats, err := s.m.pg.SkillStats()
+		if err != nil {
+			log.Printf("[skills] failed to read the call statistics: %v", err)
+		}
+		for _, st := range stats {
+			statBySkill[st.Skill] = st
+		}
+	}
 	nodes := []skillFileNode{}
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
 		dirName := e.Name()
-		node := skillFileNode{Name: dirName}
+		node := skillFileNode{Name: dirName, Agents: []string{}}
+		if st, ok := statBySkill[dirName]; ok {
+			node.Calls, node.Tasks, node.Agents, node.LastUsed = st.Calls, st.Tasks, st.Agents, st.LastUsed
+		}
 		if meta, ok := metaByDir[dirName]; ok {
 			node.Description = meta.Description
 			node.License = meta.License
@@ -781,6 +1023,42 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 		nodes = append(nodes, node)
 	}
 	writeJSON(w, 200, map[string]any{"skills": nodes})
+}
+
+// fsSkillUsage returns one skill's recent invocations, newest first (detail panel).
+func (s *Server) fsSkillUsage(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	name := r.PathValue("name")
+	if !validSkillName(name) {
+		writeErr(w, 400, "illegal skill name")
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	calls, err := pg.RecentSkillCalls(name, limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"calls": calls})
+}
+
+// fsMissingSkills lists skill names agents asked for that do not exist — the gap
+// list, i.e. which procedures are worth writing next.
+func (s *Server) fsMissingSkills(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	missing, err := pg.MissingSkillStats(limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"missing": missing})
 }
 
 // cleanStrs trims each string and drops empties.
@@ -998,7 +1276,8 @@ func skillNameFromFrontmatter(md []byte) string {
 			break // end of frontmatter
 		}
 		if inFM && strings.HasPrefix(t, "name:") {
-			return strings.TrimSpace(strings.TrimPrefix(t, "name:"))
+			v := strings.TrimSpace(strings.TrimPrefix(t, "name:"))
+			return strings.Trim(v, `"'`) // a quoted form such as name: "my skill" is accepted too
 		}
 	}
 	return ""
@@ -1014,7 +1293,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxSkillZipBytes)
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
-		writeErr(w, 400, "缺少上传文件(表单字段 file)或超出大小限制")
+		writeErr(w, 400, "the uploaded file is missing (form field file) or exceeds the size limit")
 		return
 	}
 	defer file.Close()
@@ -1023,36 +1302,43 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	zr, err := zip.NewReader(bytes.NewReader(buf), int64(len(buf)))
+	zr, err := newSkillZipReader(buf)
 	if err != nil {
-		writeErr(w, 400, "无法解析压缩包(需为 zip 格式)："+err.Error())
+		writeErr(w, 400, err.Error())
+		return
+	}
+	// entries carry UTF-8-decoded names (a GBK archive reads too) and exclude archiver junk.
+	entriesAll := skillZipEntries(zr)
+	if err := checkSkillZipMethods(entriesAll); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 
 	// locate the shallowest SKILL.md → its directory is the skill root inside the zip.
-	skillMD := ""
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || path.Base(f.Name) != "SKILL.md" {
+	var skillMD *skillZipEntry
+	for i := range entriesAll {
+		e := &entriesAll[i]
+		if path.Base(e.name) != "SKILL.md" {
 			continue
 		}
-		if skillMD == "" || strings.Count(f.Name, "/") < strings.Count(skillMD, "/") {
-			skillMD = f.Name
+		if skillMD == nil || strings.Count(e.name, "/") < strings.Count(skillMD.name, "/") {
+			skillMD = e
 		}
 	}
-	if skillMD == "" {
-		writeErr(w, 400, "压缩包内未找到 SKILL.md")
+	if skillMD == nil {
+		writeErr(w, 400, "no SKILL.md was found in the archive")
 		return
 	}
-	root := path.Dir(skillMD) // "." when SKILL.md is at the zip root
+	root := path.Dir(skillMD.name) // "." when SKILL.md is at the zip root
 	prefix := ""
 	if root != "." {
 		prefix = root + "/"
 	}
 
 	// derive + validate the skill name from the SKILL.md frontmatter.
-	md, err := readZipEntry(zr, skillMD)
+	md, err := readZipEntry(skillMD.f)
 	if err != nil {
-		writeErr(w, 400, err.Error())
+		writeErr(w, 400, "failed to read SKILL.md: "+err.Error())
 		return
 	}
 	name := skillNameFromFrontmatter(md)
@@ -1060,17 +1346,19 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		name = path.Base(strings.TrimSuffix(prefix, "/"))
 	}
 	if name == "" {
-		name = strings.TrimSuffix(hdr.Filename, ".zip")
+		base := path.Base(filepath.ToSlash(hdr.Filename))
+		name = strings.TrimSuffix(base, path.Ext(base))
 	}
 	if !validSkillName(name) {
-		writeErr(w, 400, "skill 名称无效（取自 SKILL.md 的 name 字段）："+name)
+		writeErr(w, 400, "the skill name is invalid (taken from the name field of SKILL.md): "+name+
+			" (at most 64 characters, starting with a letter, using only lowercase letters/digits/hyphens or non-ASCII letters, with no spaces, dots or path separators)")
 		return
 	}
 
 	skillPath := filepath.Join(s.skillDir, name)
 	overwrite := r.URL.Query().Get("overwrite") == "true"
 	if _, err := os.Stat(skillPath); err == nil && !overwrite {
-		writeErr(w, 409, "skill 已存在："+name+"（如需覆盖请确认后重试）")
+		writeErr(w, 409, "the skill already exists: "+name+" (to overwrite it, confirm and retry)")
 		return
 	}
 
@@ -1086,29 +1374,27 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 
 	var total int64
 	entries := 0
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
+	for _, e := range entriesAll {
+		f := e.f
+		// only files under the skill root; skip anything outside it.
+		if prefix != "" && !strings.HasPrefix(e.name, prefix) {
 			continue
 		}
-		// only files under the skill root; skip archive junk.
-		if prefix != "" && !strings.HasPrefix(f.Name, prefix) {
-			continue
-		}
-		rel := strings.TrimPrefix(f.Name, prefix)
-		if rel == "" || strings.HasPrefix(rel, "__MACOSX/") || path.Base(rel) == ".DS_Store" {
+		rel := strings.TrimPrefix(e.name, prefix)
+		if rel == "" {
 			continue
 		}
 		clean, msg := skillRelPath(rel)
 		if msg != "" {
-			writeErr(w, 400, "压缩包含非法路径 "+f.Name+"："+msg)
+			writeErr(w, 400, "the archive contains the illegal path "+e.name+": "+msg)
 			return
 		}
 		if entries++; entries > maxSkillEntries {
-			writeErr(w, 400, "压缩包文件过多")
+			writeErr(w, 400, "the archive has too many files")
 			return
 		}
 		if f.UncompressedSize64 > maxSkillFileBytes {
-			writeErr(w, 400, "文件过大："+rel)
+			writeErr(w, 400, "file too large: "+rel)
 			return
 		}
 		dst := filepath.Join(tmp, clean)
@@ -1136,12 +1422,12 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		}
 		total += n
 		if total > maxSkillTotalBytes {
-			writeErr(w, 400, "压缩包解压后过大")
+			writeErr(w, 400, "the archive is too large once extracted")
 			return
 		}
 	}
 	if _, err := os.Stat(filepath.Join(tmp, "SKILL.md")); err != nil {
-		writeErr(w, 400, "解压后缺少 SKILL.md")
+		writeErr(w, 400, "SKILL.md is missing after extraction")
 		return
 	}
 
@@ -1149,20 +1435,21 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		_ = os.RemoveAll(skillPath)
 	}
 	if err := os.Rename(tmp, skillPath); err != nil {
-		writeErr(w, 500, "安装失败："+err.Error())
+		writeErr(w, 500, "installation failed: "+err.Error())
 		return
 	}
 	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
 }
 
-// readZipEntry reads a single named entry's bytes (capped) from an open zip.
-func readZipEntry(zr *zip.Reader, name string) ([]byte, error) {
-	f, err := zr.Open(name)
+// readZipEntry reads a single entry's bytes (capped). Takes the *zip.File rather than
+// a name because zr.Open rejects names that aren't valid UTF-8 (GBK-named archives).
+func readZipEntry(f *zip.File) ([]byte, error) {
+	rc, err := f.Open()
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, maxSkillFileBytes))
+	defer rc.Close()
+	return io.ReadAll(io.LimitReader(rc, maxSkillFileBytes))
 }
 
 func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
@@ -1186,23 +1473,52 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"deleted": name})
 }
 
-// reFilePath is a strict ASCII whitelist for relative paths inside a skill directory.
-// Allowed: A-Z a-z 0-9 hyphen underscore dot forward-slash.
-// This blocks before any normalization: null bytes, backslash, %, unicode look-alikes,
-// control characters, and any other byte not in the set.
-// Go's net/http URL-decodes PathValue once (e.g. %2F→/ %2e→.), so an attacker who
-// sends %252e%252e gets the literal string "%2e%2e" here — the '%' fails the whitelist.
-var reFilePath = regexp.MustCompile(`^[A-Za-z0-9\-_./]+$`)
+// skillPathBlocked lists the ASCII characters a skill-relative path may not contain.
+// '\' is a Windows separator; '%' keeps double-URL-encoding tricks from surviving
+// (Go's net/http URL-decodes PathValue once — %2F→/ %2e→. — so an attacker sending
+// %252e%252e arrives here as the literal "%2e%2e" and is rejected on the '%'); '#'
+// and '?' would truncate the path when it travels back through a URL; the rest are
+// reserved on Windows filesystems.
+const skillPathBlocked = `\%#?*:"<>|`
+
+// skillPathRune reports whether r may appear in a client-supplied skill path.
+// It is a blacklist over Unicode rather than an ASCII whitelist so that non-ASCII letters (and any
+// other script) file names work, while everything that makes path validation hard is
+// still refused: control/format characters, look-alike whitespace, separators.
+func skillPathRune(r rune) bool {
+	switch {
+	case r < 0x20, r == 0x7f, r == utf8.RuneError:
+		return false // NUL & control characters, invalid UTF-8
+	case strings.ContainsRune(skillPathBlocked, r):
+		return false
+	case unicode.Is(unicode.Cf, r), unicode.Is(unicode.Co, r), unicode.Is(unicode.Cs, r):
+		return false // zero-width joiners, bidi overrides (RLO filename spoofing), private use
+	case r != ' ' && unicode.IsSpace(r):
+		return false // NBSP / an ideographic space and the like: they look like a space but are not
+	}
+	return true
+}
+
+// maxSkillPathLen caps a relative path so a pathological name can't reach the syscall.
+const maxSkillPathLen = 512
 
 // skillRelPath validates a relative file path supplied by the client.
 // Returns the cleaned path and an empty error string on success.
-// Validation order matters: whitelist first (before Clean) so encoding tricks can't
-// survive normalization.
+// Validation order matters: character check first (before Clean) so encoding tricks
+// can't survive normalization.
 func skillRelPath(file string) (string, string) {
-	// 1. Whitelist — reject anything outside [A-Za-z0-9-_./] before normalization.
-	//    This alone defeats: null bytes, backslash, %, unicode, control chars.
-	if !reFilePath.MatchString(file) {
-		return "", "invalid path: only [A-Za-z0-9-_./] allowed"
+	// 1. Character check — before normalization. Defeats null bytes, backslash,
+	//    '%', control characters and unicode look-alikes; CJK names pass through.
+	if file == "" || len(file) > maxSkillPathLen {
+		return "", "invalid path: empty or too long"
+	}
+	if !utf8.ValidString(file) {
+		return "", "invalid path: not valid UTF-8"
+	}
+	for _, r := range file {
+		if !skillPathRune(r) {
+			return "", "invalid path: illegal character " + strconv.QuoteRune(r)
+		}
 	}
 	// 2. Reject ".." explicitly. With the whitelist above, encoding bypass is already
 	//    impossible, but we keep this check so the intent is obvious to reviewers.
@@ -1477,10 +1793,14 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// APIKey has json:"-" on db.LLMProfile so it is never leaked to the UI on
-	// read; accept it here via a sibling field for create/update.
+	// read; accept it here via a sibling field for create/update. Streaming is a
+	// *bool shadowing the embedded json:"streaming": an absent field must default
+	// to streaming (true), which a plain bool zero value (false = non-streaming)
+	// would get wrong — legacy/partial clients that never send it stay streaming.
 	var body struct {
 		db.LLMProfile
-		APIKey string `json:"api_key"`
+		APIKey    string `json:"api_key"`
+		Streaming *bool  `json:"streaming"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1488,18 +1808,63 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
+	p.Streaming = body.Streaming == nil || *body.Streaming
+	// The output cap: a negative value is meaningless, so it is zeroed (= do not send that field). The field-name switch is only
+	// relevant to Chat Completions -- anthropic and openai-responses each hard-code their own field name, so storing it would only mislead a later reader,
+	// and it is therefore cleared for any non-openai format. An unknown value is cleared too, so a DB CHECK error is never thrown at the user.
+	if p.MaxTokens < 0 {
+		p.MaxTokens = 0
+	}
+	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
+		p.MaxTokensField = ""
+	}
 	id, err := pg.SaveProfile(&p)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// Editing a profile rebuilds any task pinned to it on its next round.
+	// Editing a profile rebuilds any task pinned to it on its next round. Reapply
+	// the active profile too: the global fallback and explicit task chains must
+	// repopulate the same provider-cache entry and therefore share one limiter.
 	s.invalidateProfileAgents()
-	// If we just edited the active profile, hot-apply so changes take effect now.
-	if act, _ := pg.ActiveProfile(); act != nil && act.ID == id {
-		s.reapplyActiveProfile()
-	}
+	// Hot-apply. Not just when the ACTIVE profile changed: with failover on, any
+	// profile's key/model/priority/pool_exclude edit reshapes the chain, so the
+	// engine's provider has to be rebuilt either way.
+	s.reapplyActiveProfile()
 	writeJSON(w, 200, map[string]any{"id": id})
+}
+
+// pgGetLLMRetryPolicy returns the global retry policy (the count + interval of each of the five layers). Never configured -> all zeros,
+// which the frontend displays as "default".
+func (s *Server) pgGetLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	writeJSON(w, 200, pg.LLMRetryPolicy())
+}
+
+// pgSaveLLMRetryPolicy saves the global retry policy. The three layers that "travel with the endpoint" (connect / empty response / same-provider
+// safe window) are build or call parameters of a provider, so after a change the cached providers must be
+// rebuilt; the circuit-breaker parameters are pushed straight to the process-level Registry.
+func (s *Server) pgSaveLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var pol db.LLMRetryPolicy
+	if err := decode(r, &pol); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if err := pg.SetLLMRetryPolicy(pol); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	s.applyRetryPolicy()
+	s.invalidateProfileAgents()
+	s.reapplyActiveProfile()
+	writeJSON(w, 200, pg.LLMRetryPolicy())
 }
 
 func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
@@ -1508,12 +1873,48 @@ func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := pathInt(r, "id")
-	if err := pg.DeleteProfile(id); err != nil {
-		writeErr(w, 500, err.Error())
+	if err := pg.DeleteProfileContext(r.Context(), id); err != nil {
+		switch {
+		case errors.Is(err, db.ErrActiveLLMProfileDelete):
+			writeErr(w, 409, "the currently active LLM configuration cannot be deleted; activate another one first")
+		case errors.Is(err, db.ErrLLMProfileReferencesChanged):
+			writeErr(w, 409, "the LLM configuration is being modified by a task or session, please retry")
+		case errors.Is(err, context.DeadlineExceeded):
+			writeErr(w, 409, "timed out waiting for the LLM configuration's references to be released, please retry")
+		case errors.Is(err, db.ErrLLMProfileNotFound):
+			writeErr(w, 404, err.Error())
+		default:
+			writeErr(w, 500, err.Error())
+		}
 		return
 	}
 	s.invalidateProfileAgents() // drop cached agents for the removed profile
+	s.llmHealth.Reset(id)       // its breaker state is meaningless now (row is FK-cascaded away)
+	s.restoreTasksAfterProfileDelete(pg)
+	// Cache invalidation also removed the active profile's shared provider entry.
+	// Reapply after task-state sync so the wake-up observes the post-delete chain.
+	s.reapplyActiveProfile()
 	writeJSON(w, 200, map[string]any{"deleted": id})
+}
+
+func (s *Server) restoreTasksAfterProfileDelete(pg *db.DB) {
+	for _, task := range s.m.List() {
+		if taskID, err := strconv.ParseInt(task.ID, 10, 64); err == nil {
+			if pt, err := pg.GetTask(taskID); err == nil && pt != nil {
+				s.syncTaskLLMState(pt)
+				// Deleting the active entry may advance the task to a ready successor,
+				// or clear the explicit chain and restore its Agent/global fallback.
+				// Resume only intents that were blocked by the exhausted chain; a
+				// paused task remains paused and terminal tasks remain immutable.
+				if !isTerminalStatus(task.lifecycleSnapshot().Status) && s.taskRuntimeAvailable(task, "planner", "worker") {
+					if _, reopenErr := task.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMQuota); reopenErr != nil {
+						log.Printf("[llm-profile] task %s reopen quota-blocked intents after profile delete: %v", task.ID, reopenErr)
+					}
+				}
+				task.Notify()
+			}
+		}
+	}
 }
 
 func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
@@ -1537,14 +1938,216 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// --- prompt template helpers (Go text/template + catalog 白名单) ---
+// pgLLMPoolStatus reports the failover switches, the resolved chain order
+// and every profile's circuit-breaker state — what the LLM page renders as the
+// "failover order" strip and the per-card health badges.
+func (s *Server) pgLLMPoolStatus(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	writeJSON(w, 200, s.llmPoolStatus())
+}
+
+// pgLLMPoolReset clears a tripped profile's circuit breaker so the next call
+// tries it again immediately ("restore now"). id=0 clears every profile.
+func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var body struct {
+		ID int64 `json:"id"` // 0 / omitted = all
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if body.ID > 0 {
+		s.llmHealth.Reset(body.ID)
+	} else {
+		for id := range s.llmHealth.Snapshot() {
+			s.llmHealth.Reset(id)
+		}
+	}
+	writeJSON(w, 200, s.llmPoolStatus())
+}
+
+// pgListModels fetches available models from the provider's API endpoint.
+// Supports OpenAI-format (GET /models) and Anthropic-format (GET /v1/models); for
+// Anthropic-compatible third parties (e.g. DeepSeek) whose model list lives only on
+// the OpenAI path, it falls back to the OpenAI endpoint at the stripped root.
+func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Provider  string `json:"provider"` // "openai" | "anthropic"
+		BaseURL   string `json:"base_url"`
+		APIKey    string `json:"api_key"`
+		Proxy     string `json:"proxy"`
+		ProfileID *int64 `json:"profile_id"` // fallback: use stored key from this profile
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	// Resolve API key: form input > profile stored key.
+	apiKey := strings.TrimSpace(req.APIKey)
+	if apiKey == "" && req.ProfileID != nil {
+		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+			apiKey = p.APIKey
+		}
+	}
+	if apiKey == "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "no API key was provided"})
+		return
+	}
+
+	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	provider := strings.TrimSpace(req.Provider)
+
+	// Candidate endpoints to try in order. Some Anthropic-compatible providers
+	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
+	// the model list only on their OpenAI-format path — so for anthropic we fall
+	// back to the OpenAI endpoint at the stripped root.
+	type candidate struct {
+		url string
+		hdr http.Header
+	}
+	bearerHdr := func() http.Header {
+		h := http.Header{}
+		h.Set("Authorization", "Bearer "+apiKey)
+		return h
+	}
+	anthropicHdr := func() http.Header {
+		h := http.Header{}
+		h.Set("x-api-key", apiKey)
+		h.Set("anthropic-version", "2023-06-01")
+		return h
+	}
+
+	var candidates []candidate
+	switch provider {
+	case "openai", "openai-responses":
+		// Responses API shares the OpenAI model list at /v1/models; tolerate a full
+		// endpoint URL of either format.
+		if baseURL == "" {
+			baseURL = "https://api.openai.com/v1"
+		}
+		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/responses"), "/")
+		candidates = append(candidates, candidate{b + "/models", bearerHdr()})
+	default: // anthropic
+		if baseURL == "" {
+			baseURL = "https://api.anthropic.com"
+		}
+		b := strings.TrimRight(strings.TrimSuffix(baseURL, "/v1/messages"), "/")
+		candidates = append(candidates, candidate{b + "/v1/models", anthropicHdr()})
+		// Fallback for Anthropic-compatible third parties whose model list lives on
+		// the OpenAI path: strip a trailing /anthropic and try the OpenAI endpoint.
+		if root := strings.TrimRight(strings.TrimSuffix(b, "/anthropic"), "/"); root != b {
+			candidates = append(candidates,
+				candidate{root + "/models", bearerHdr()},
+				candidate{root + "/v1/models", bearerHdr()},
+			)
+		}
+	}
+
+	// Build HTTP client with optional proxy.
+	transport := &http.Transport{}
+	if p := strings.TrimSpace(req.Proxy); p != "" {
+		if pu, err := url.Parse(p); err == nil {
+			transport.Proxy = http.ProxyURL(pu)
+		}
+	}
+	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+
+	// Try each candidate; return the first that yields a non-empty model list.
+	var lastErr string
+	emptyOK := false
+	for _, c := range candidates {
+		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, c.url, nil)
+		if err != nil {
+			lastErr = "failed to build the request: " + err.Error()
+			continue
+		}
+		httpReq.Header = c.hdr
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			lastErr = "the request failed: " + err.Error()
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Sprintf("the API returned %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
+			continue
+		}
+		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
+		var parsed struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			lastErr = "failed to parse the response: " + err.Error()
+			continue
+		}
+		models := make([]string, 0, len(parsed.Data))
+		for _, m := range parsed.Data {
+			if m.ID != "" {
+				models = append(models, m.ID)
+			}
+		}
+		if len(models) > 0 {
+			writeJSON(w, 200, map[string]any{"ok": true, "models": models})
+			return
+		}
+		emptyOK = true // 200 but no model ids — keep trying other candidates
+	}
+	if emptyOK {
+		writeJSON(w, 200, map[string]any{"ok": true, "models": []string{}})
+		return
+	}
+	if lastErr == "" {
+		lastErr = "no model list was obtained"
+	}
+	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
+}
+
+// --- prompt template helpers (Go text/template + a catalog allowlist) ---
+
+// globalPromptVars are runtime variables available to EVERY agent (built-in and
+// custom) regardless of its per-agent catalog. Each agent's render path fills them
+// (see agent.nowStr, rendered fresh each turn), so a prompt may always reference
+// {{.Now}} — e.g. subtract it from a fixed start stamp to reason about elapsed time.
+var globalPromptVars = []db.PromptVar{
+	{Name: "Now", Description: "the server's current time (refreshed live on every run; subtract a fixed start time to work out the elapsed duration)", Example: "2026-08-11 14:30:00 CST", Source: "runtime"},
+	{Name: "DataDir", Description: "the server's data root directory (the root of every task/session artifact; each agent actually writes into a subdirectory such as <DataDir>/<taskID>)", Example: "/app/data", Source: "runtime"},
+}
+
+// withGlobalVars appends the universal runtime vars onto an agent's own catalog,
+// so validation / the UI variable list / preview all recognize {{.Now}} etc.
+// A stored catalog entry that collides with a global name is dropped: the global
+// runtime var is authoritative (it's what the render path actually resolves), and
+// this keeps the returned list name-unique so the UI never sees duplicate keys.
+func withGlobalVars(vars []db.PromptVar) []db.PromptVar {
+	globalNames := make(map[string]bool, len(globalPromptVars))
+	for _, g := range globalPromptVars {
+		globalNames[g.Name] = true
+	}
+	out := make([]db.PromptVar, 0, len(vars)+len(globalPromptVars))
+	for _, v := range vars {
+		if globalNames[v.Name] {
+			continue // shadowed by the authoritative global runtime var
+		}
+		out = append(out, v)
+	}
+	return append(out, globalPromptVars...)
+}
 
 // validateTemplate parses the template and rejects any {{.Var}} not in the catalog.
 // Returns "" if valid, otherwise an error message.
 func validateTemplate(tmpl string, catalog []db.PromptVar) string {
 	t, err := template.New("p").Option("missingkey=error").Parse(tmpl)
 	if err != nil {
-		return "模板语法错误: " + err.Error()
+		return "template syntax error: " + err.Error()
 	}
 	allowed := map[string]bool{}
 	for _, v := range catalog {
@@ -1552,7 +2155,7 @@ func validateTemplate(tmpl string, catalog []db.PromptVar) string {
 	}
 	for _, name := range templateFields(t) {
 		if !allowed[name] {
-			return "变量 {{." + name + "}} 不在该 agent 允许列表"
+			return "the variable {{." + name + "}} is not on that agent's allowlist"
 		}
 	}
 	return ""
